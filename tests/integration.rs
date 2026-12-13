@@ -3834,10 +3834,13 @@ fn t45_wt_meta_stamps_updates_clears_and_surfaces_in_dag_and_ui_json() {
     assert_eq!(new["lease"]["goal"], "ship it");
     assert_eq!(new["lease"]["activity_log"], log.to_str().unwrap());
 
-    // Update one field, leave others; clear another with "".
-    let upd = f.mq_json(&["wt", "meta", "meta-wt", "--goal", "ship it faster", "--acceptance", ""]);
+    // Update one field + owner identity, leave others; clear another with "".
+    let upd = f.mq_json(&[
+        "wt", "meta", "meta-wt", "--goal", "ship it faster", "--owner", "gemini-neon", "--acceptance", "",
+    ]);
     assert!(upd["meta"].is_null(), "flattened, no nested meta key");
     assert_eq!(upd["goal"], "ship it faster");
+    assert_eq!(upd["owner"], "gemini-neon");
     assert_eq!(upd["card"], "FW-9");
     assert!(upd.get("acceptance").is_none(), "cleared: {upd}");
 

@@ -276,12 +276,14 @@ pub fn wt_renew(
     Ok(lease)
 }
 
-/// Stamp/update first-class metadata (`card`/`goal`/`acceptance`/`activity_log`) on a lease.
+/// Stamp/update first-class metadata (`card`/`goal`/`acceptance`/`activity_log`) and optional
+/// `owner` identity on a lease.
 pub fn wt_meta(
     repo: &GitRepo,
     paths: &MqPaths,
     name: Option<&str>,
     update: &LeaseMeta,
+    owner: Option<&str>,
 ) -> Result<WorktreeLease> {
     let lease_name = match name {
         Some(n) => resolve_lease_name_unlocked(paths, n).unwrap_or_else(|| n.to_string()),
@@ -293,6 +295,14 @@ pub fn wt_meta(
     let mut lease = read_lease_unlocked(paths, &lease_name)
         .ok_or_else(|| anyhow!("lease '{lease_name}' not found"))?;
     lease.meta.apply(update);
+    if let Some(o) = owner {
+        let trimmed = o.trim();
+        lease.owner = if trimmed.is_empty() {
+            None
+        } else {
+            Some(trimmed.to_string())
+        };
+    }
     lease.updated_at = now_unix();
     save_lease_unlocked(paths, &lease)?;
     Ok(lease)

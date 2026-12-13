@@ -6,7 +6,11 @@
 2. **Work inside leased pooled `git-mq` worktrees (never raw `git worktree add`).**
    - Inspect in-flight work first (`git mq status`, `git mq wt dag`, `git mq failures`), then start in a linked worktree:
      ```sh
-     git mq wt new <slug> --owner <agent>
+     git mq wt new <slug> --owner <model/agent> --goal "<short 3-6 word goal>"
+     ```
+   - Whenever starting or pivoting tasks inside a worktree, stamp a concise UI-fitting goal and your model/agent identity so `git mq ui` displays what each workspace is doing (auto-detects the current worktree from `$PWD`):
+     ```sh
+     git mq wt meta --goal "<short 3-6 word goal>" --owner "<model/agent>"
      ```
    - `.mq.toml` enables `pool_size = 4` with `clean_ignored = false`, so `git mq wt new <slug>` creates a task-named symlink `.worktrees/<slug> -> wt-slot-*` and keeps gitignored Cargo build caches warm across tasks.
 3. **Run both gate checks before submitting.**

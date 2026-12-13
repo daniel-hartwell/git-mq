@@ -1000,16 +1000,18 @@ fn cmd_wt(repo: &GitRepo, paths: &MqPaths, action: WtAction, json: bool) -> Resu
             name,
             card,
             goal,
+            owner,
             acceptance,
             activity_log,
         } => {
             let update = LeaseMeta { card, goal, acceptance, activity_log };
-            let lease = wt_meta(repo, paths, name.as_deref(), &update)?;
+            let lease = wt_meta(repo, paths, name.as_deref(), &update, owner.as_deref())?;
             emit(&lease, json, || {
                 let m = &lease.meta;
                 format!(
-                    "lease '{}': card={} goal={} activity_log={}",
+                    "lease '{}': owner={} card={} goal={} activity_log={}",
                     lease.name,
+                    lease.owner.as_deref().unwrap_or("-"),
                     m.card.as_deref().unwrap_or("-"),
                     m.goal.as_deref().unwrap_or("-"),
                     m.activity_log.as_deref().unwrap_or("-")

@@ -405,10 +405,16 @@ fn describe<'a>(app: &'a AppState, entry: &'a LaneEntry, now: u64) -> Row<'a> {
             Row {
                 state,
                 color,
-                title: card
-                    .as_ref()
-                    .map(|c| c.title.as_str())
+                title: n
+                    .meta
+                    .goal
+                    .as_deref()
                     .filter(|s| !s.is_empty())
+                    .or_else(|| {
+                        card.as_ref()
+                            .map(|c| c.title.as_str())
+                            .filter(|s| !s.is_empty())
+                    })
                     .unwrap_or(&n.name),
                 owner: n.owner.as_deref().unwrap_or(""),
                 time: ttl,
@@ -655,6 +661,16 @@ fn detail(f: &mut Frame<'_>, area: Rect, app: &AppState) {
                 .get(&n.name)
                 .map(|n| format!("{n} uncommitted"))
                 .unwrap_or_else(|| "unknown changes".into());
+            field("Slug", &n.name);
+            if let Some(ref g) = n.meta.goal {
+                field("Goal", g);
+            }
+            if let Some(ref o) = n.owner {
+                field("Identity", o);
+            }
+            if let Some(ref a) = n.meta.acceptance {
+                field("Accept", a);
+            }
             field(
                 "Lease",
                 &format!(

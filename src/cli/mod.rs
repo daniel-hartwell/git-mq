@@ -261,14 +261,18 @@ pub enum WtAction {
         #[arg(long)]
         activity_log: Option<String>,
     },
-    /// Stamp or update card/goal/acceptance/activity-log metadata on a lease (empty string clears).
+    /// Stamp or update card/goal/acceptance/activity-log/owner metadata on a lease (empty string clears).
     Meta {
         /// Lease name (infers current worktree when omitted).
         name: Option<String>,
         #[arg(long)]
         card: Option<String>,
+        /// Short UI-fitting goal shown as the worktree title in `git mq ui`.
         #[arg(long)]
         goal: Option<String>,
+        /// Agent/model identity shown on the worktree card in `git mq ui`.
+        #[arg(long)]
+        owner: Option<String>,
         #[arg(long)]
         acceptance: Option<String>,
         #[arg(long)]

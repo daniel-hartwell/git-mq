@@ -2465,4 +2465,33 @@ mod tests {
             Some(SelectableRow::Stack(n)) if n.name == "auth"
         ));
     }
+
+    #[test]
+    fn polish_overview_and_stack_dag_display_worktree_goal_and_owner_identity() {
+        use crate::tui::overview::Overview;
+
+        let mut app = sample_app();
+        app.dag.nodes[0].meta.goal = Some("Fix D3D9 resize".into());
+        app.dag.nodes[0].owner = Some("gemini-neon".into());
+        app.view = UiView::Overview;
+        app.overview.tab = 2; // Worktrees tab
+        Overview::rebuild(&mut app, true);
+
+        let mut term = Terminal::new(TestBackend::new(120, 24)).unwrap();
+        term.draw(|f| render(f, &app)).unwrap();
+        let text = screen_text(&term).join("\n");
+        assert!(text.contains("Fix D3D9 resize"), "{text}");
+        assert!(text.contains("gemini-neon"), "{text}");
+
+        // Selecting that worktree also shows Goal + Identity in the Inspector.
+        app.overview.step(1);
+        term.draw(|f| render(f, &app)).unwrap();
+        let detail = screen_text(&term).join("\n");
+        assert!(detail.contains("Identity") && detail.contains("gemini-neon"), "{detail}");
+
+        app.open_stack_dag();
+        term.draw(|f| render(f, &app)).unwrap();
+        let dag_text = screen_text(&term).join("\n");
+        assert!(dag_text.contains("Fix D3D9 resize"), "{dag_text}");
+    }
 }

@@ -169,7 +169,13 @@ pub(super) fn build_rows(app: &AppState) -> Vec<StackDagRow> {
             parents,
             glyph,
             color,
-            name: node.name.clone(),
+            name: node
+                .meta
+                .goal
+                .as_deref()
+                .filter(|s| !s.is_empty())
+                .unwrap_or(&node.name)
+                .to_string(),
             status,
             meta: meta_parts.join(" · "),
         });
