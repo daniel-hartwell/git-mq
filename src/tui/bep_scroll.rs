@@ -118,11 +118,13 @@ impl AppState {
         true
     }
 
-    pub(super) fn wheel_bep(&self, mouse: MouseEvent) {
-        let Some(pane) = self.bep_pane() else { return };
+    pub(super) fn wheel_bep(&self, mouse: MouseEvent) -> bool {
+        let Some(pane) = self.bep_pane() else {
+            return false;
+        };
         let mut view = pane.get();
         if !view.panel.contains(Position::new(mouse.column, mouse.row)) {
-            return;
+            return false;
         }
         let step = view.height.min(3);
         view.first = match mouse.kind {
@@ -130,8 +132,9 @@ impl AppState {
             MouseEventKind::ScrollDown => {
                 (view.first + step).min(view.total.saturating_sub(view.height))
             }
-            _ => return,
+            _ => return false,
         };
         pane.set(view);
+        true
     }
 }

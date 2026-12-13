@@ -5,6 +5,7 @@ mod batch;
 pub mod inspect;
 mod overview;
 use overview::Overview;
+mod polish;
 pub mod swimlanes;
 mod theme;
 pub mod timeline;
@@ -348,6 +349,7 @@ pub struct AppState {
     selected_batch: Option<u64>,
     pub bep: Option<bep::BepSnapshot>,
     bep_scroll: bep_scroll::BepScroll,
+    overlay_scroll: polish::OverlayScroll,
     /// Lazily-loaded Waterfall Timeline (loaded on-demand ONLY when viewing Timeline).
     pub timeline: Option<timeline::Timeline>,
     /// Waterfall sort mode: `true` = by duration descending, `false` = by start time ascending.
@@ -359,9 +361,12 @@ pub struct AppState {
     pub lane_selected: [usize; 4],
     pub selected: usize,
     pub overlay: OverlayMode,
+    pub help: bool,
     pub search_mode: bool,
     pub search_query: String,
     pub status_msg: String,
+    pub toast: Option<polish::Toast>,
+    pub pending_confirm: Option<polish::PendingConfirm>,
     pub inspected_key: Option<String>,
     pub title_cache: Option<String>,
     pub body_cache: String,
@@ -372,6 +377,175 @@ pub struct AppState {
 }
 
 impl AppState {
+    pub fn set_toast(&mut self, kind: polish::ToastKind, msg: impl Into<String>) {
+        let msg = msg.into();
+        self.status_msg = msg.clone();
+        self.toast = Some(polish::Toast::new(kind, msg));
+    }
+
+    pub fn clear_toast(&mut self) {
+        self.status_msg.clear();
+        self.toast = None;
+    }
+
+    pub fn active_toast(&self) -> Option<polish::Toast> {
+        if let Some(ref t) = self.toast {
+            if !t.is_expired(Instant::now()) {
+                return Some(t.clone());
+            }
+        }
+        if !self.status_msg.is_empty() {
+            return Some(polish::Toast::new(polish::ToastKind::Info, self.status_msg.clone()));
+        }
+        None
+    }
+
+    pub fn poll_interval(&self) -> Duration {
+        let active = self.queue.active_batch.is_some()
+            || self.queue.items.iter().any(|i| i.state == ItemState::Testing);
+        if active {
+            polish::ACTIVE_POLL_INTERVAL
+        } else {
+            polish::IDLE_POLL_INTERVAL
+        }
+    }
+
+    pub fn stacked_dependent_count(&self, item_id: &str) -> usize {
+        self.queue
+            .items
+            .iter()
+            .filter(|i| {
+                !i.state.is_terminal()
+                    && i.id != item_id
+                    && i.after.iter().any(|dep| dep == item_id)
+            })
+            .count()
+    }
+
+    pub fn selection_key(&self) -> Option<String> {
+        match self.view {
+            UiView::Classic => match self.selectable_rows().get(self.selected) {
+                Some(SelectableRow::Item(i)) => Some(format!("item:{}", i.id)),
+                Some(SelectableRow::Stack(n)) => Some(format!("wt:{}", n.name)),
+                None => None,
+            },
+            UiView::Swimlanes => {
+                let lanes = swimlanes::build_lanes(self);
+                let l = self.active_lane.min(3);
+                lanes[l]
+                    .get(self.lane_selected[l])
+                    .map(polish::lane_entry_key)
+            }
+            UiView::Overview => None,
+        }
+    }
+
+    pub fn restore_selection(&mut self, key: Option<&str>) {
+        match self.view {
+            UiView::Classic => {
+                let rows = self.selectable_rows();
+                if let Some(k) = key {
+                    if let Some(pos) = rows.iter().position(|r| match r {
+                        SelectableRow::Item(i) => format!("item:{}", i.id) == k,
+                        SelectableRow::Stack(n) => format!("wt:{}", n.name) == k,
+                    }) {
+                        self.selected = pos;
+                        return;
+                    }
+                }
+                if !rows.is_empty() && self.selected >= rows.len() {
+                    self.selected = rows.len() - 1;
+                }
+            }
+            UiView::Swimlanes => {
+                let lanes = swimlanes::build_lanes(self);
+                let l = self.active_lane.min(3);
+                if let Some(k) = key {
+                    if let Some(pos) = lanes[l].iter().position(|e| polish::lane_entry_key(e) == k) {
+                        self.lane_selected[l] = pos;
+                        return;
+                    }
+                }
+                if !lanes[l].is_empty() && self.lane_selected[l] >= lanes[l].len() {
+                    self.lane_selected[l] = lanes[l].len() - 1;
+                }
+            }
+            UiView::Overview => {}
+        }
+    }
+
+    /// Predictable single-layer Esc cascade:
+    /// pending_confirm -> search_mode -> help -> overview.expanded -> overlay -> clear search_query.
+    pub fn handle_esc(&mut self) -> bool {
+        if self.pending_confirm.take().is_some() {
+            return true;
+        }
+        if self.search_mode {
+            self.search_mode = false;
+            self.search_query.clear();
+            self.selected = 0;
+            if self.view == UiView::Overview {
+                Overview::rebuild(self, true);
+            }
+            return true;
+        }
+        if self.help || self.overview.help {
+            self.help = false;
+            self.overview.help = false;
+            return true;
+        }
+        if self.overview.expanded {
+            self.overview.expanded = false;
+            return true;
+        }
+        if self.overlay != OverlayMode::None {
+            self.overlay = OverlayMode::None;
+            self.overlay_scroll.reset();
+            return true;
+        }
+        if !self.search_query.is_empty() {
+            self.search_query.clear();
+            self.selected = 0;
+            if self.view == UiView::Overview {
+                Overview::rebuild(self, true);
+            }
+            return true;
+        }
+        false
+    }
+
+    pub fn handle_mouse_scroll(&mut self, mouse: crossterm::event::MouseEvent) {
+        use crossterm::event::MouseEventKind;
+        if self.overlay != OverlayMode::None && self.overlay_scroll.handle_wheel(mouse) {
+            return;
+        }
+        if self.wheel_bep(mouse) {
+            return;
+        }
+        let delta: isize = match mouse.kind {
+            MouseEventKind::ScrollUp => -1,
+            MouseEventKind::ScrollDown => 1,
+            _ => return,
+        };
+        if self.overlay != OverlayMode::None || self.help || self.overview.help || self.overview.expanded {
+            return;
+        }
+        match self.view {
+            UiView::Overview => self.overview.step(delta),
+            UiView::Swimlanes => {
+                let lanes = swimlanes::build_lanes(self);
+                let lens = [lanes[0].len(), lanes[1].len(), lanes[2].len(), lanes[3].len()];
+                self.step_swimlane_selection(lens, delta);
+            }
+            UiView::Classic => {
+                let len = self.selectable_rows().len();
+                if len > 0 {
+                    self.selected = self.selected.saturating_add_signed(delta).min(len - 1);
+                }
+            }
+        }
+    }
+
     /// Move selection up (`delta < 0`) or down (`delta > 0`) in Swimlanes view, seamlessly
     /// crossing lane boundaries to the next/previous non-empty lane.
     pub fn step_swimlane_selection(&mut self, lane_lens: [usize; 4], delta: isize) {
@@ -626,6 +800,7 @@ fn run_loop(
         activity: None,
         bep: None,
         bep_scroll: Default::default(),
+        overlay_scroll: Default::default(),
         selected_batch: None,
         timeline: None,
         timeline_sort_by_dur: true,
@@ -636,9 +811,12 @@ fn run_loop(
         lane_selected: [0; 4],
         selected: 0,
         overlay: OverlayMode::None,
+        help: false,
         search_mode: false,
         search_query: String::new(),
         status_msg: String::new(),
+        toast: None,
+        pending_confirm: None,
         inspected_key: None,
         title_cache: None,
         body_cache: String::new(),
@@ -658,6 +836,7 @@ fn run_loop(
     loop {
         let refresh = last_refresh.elapsed() >= Duration::from_millis(500);
         if refresh {
+            let prev_key = app.selection_key();
             app.queue = load_state(paths, repo, &target_branch, "", cfg.queue.batch_size);
             app.dag = wt::wt_dag(repo, paths).unwrap_or_default();
             app.flywheel = load_flywheel_snapshot(repo.root());
@@ -675,10 +854,8 @@ fn run_loop(
                     app.overview.jump_to_batch();
                 }
                 initial = false;
-            }
-            let max_len = if app.view == UiView::Classic { app.selectable_rows().len() } else { 0 };
-            if max_len > 0 && app.selected >= max_len {
-                app.selected = max_len - 1;
+            } else {
+                app.restore_selection(prev_key.as_deref());
             }
             sync_inspector_cache(&mut app, repo, paths);
             let want = match app.current_row() {
@@ -704,13 +881,38 @@ fn run_loop(
         batches.sync(&mut app,paths,refresh);
         terminal.draw(|f| widgets::render(f, &app))?;
 
-        if event::poll(if app.view == UiView::Overview { Duration::from_millis(500).saturating_sub(last_refresh.elapsed()) } else { Duration::from_millis(100) })? {
+        let poll_timeout = app
+            .poll_interval()
+            .min(Duration::from_millis(500).saturating_sub(last_refresh.elapsed()));
+        if event::poll(poll_timeout)? {
             let event = event::read()?;
             if let Event::Mouse(mouse) = event {
-                app.wheel_bep(mouse);
+                app.handle_mouse_scroll(mouse);
             }
             if let Event::Key(key) = event {
                 if key.kind != KeyEventKind::Press {
+                    continue;
+                }
+                if let Some(confirm) = app.pending_confirm.take() {
+                    match key.code {
+                        KeyCode::Char('y' | 'Y') | KeyCode::Enter => {
+                            match cancel_item(repo, paths, &confirm.item_id, false) {
+                                Ok(_) => app.set_toast(
+                                    polish::ToastKind::Ok,
+                                    format!("Cancelled {}", confirm.item_id),
+                                ),
+                                Err(e) => app.set_toast(
+                                    polish::ToastKind::Err,
+                                    format!("Cancel failed: {e}"),
+                                ),
+                            }
+                            last_refresh = Instant::now() - Duration::from_secs(1);
+                        }
+                        _ => {
+                            app.set_toast(polish::ToastKind::Info, "Cancel aborted");
+                        }
+                    }
+                    sync_inspector_cache(&mut app, repo, paths);
                     continue;
                 }
                 if app.overview.expanded {
@@ -721,10 +923,13 @@ fn run_loop(
                     }
                     continue;
                 }
-                if app.overview.help {
+                if app.help || app.overview.help {
                     match key.code {
                         KeyCode::Char('q') => break,
-                        KeyCode::Esc | KeyCode::Char('?') => app.overview.help = false,
+                        KeyCode::Esc | KeyCode::Char('?') => {
+                            app.help = false;
+                            app.overview.help = false;
+                        }
                         _ => {}
                     }
                     continue;
@@ -732,9 +937,7 @@ fn run_loop(
                 if app.search_mode {
                     match key.code {
                         KeyCode::Esc => {
-                            app.search_mode = false;
-                            app.search_query.clear();
-                            app.selected = 0;
+                            app.handle_esc();
                         }
                         KeyCode::Enter => {
                             app.search_mode = false;
@@ -749,29 +952,38 @@ fn run_loop(
                         }
                         _ => {}
                     }
-                    if app.view == UiView::Overview && key.code != KeyCode::Enter {
+                    if app.view == UiView::Overview && key.code != KeyCode::Enter && key.code != KeyCode::Esc {
                         Overview::rebuild(&mut app, true);
                     }
                     sync_inspector_cache(&mut app, repo, paths);
                     continue;
                 }
+                if app.overlay != OverlayMode::None
+                    && app.overlay != OverlayMode::LiveBep
+                    && app.overlay_scroll.handle_key(key.code, key.modifiers)
+                {
+                    continue;
+                }
                 if app.scroll_bep(key.code) {
                     continue;
                 }
-                app.status_msg.clear();
+                app.clear_toast();
                 if app.overview.read_only && matches!(key.code, KeyCode::Char('p' | 'd' | 'r' | 'x' | 'P')) {
-                    app.status_msg = "Read only · queue changes disabled".into();
+                    app.set_toast(polish::ToastKind::Warn, "Read only · queue changes disabled");
                     continue;
                 }
                 let overview = app.view == UiView::Overview;
+                let prev_overlay = app.overlay;
                 match key.code {
                     KeyCode::Char('q') => break,
                     KeyCode::Char('i') if overview && app.overlay == OverlayMode::None => {
                         app.overview.expanded = app.overview.current().is_some();
                     }
-                    KeyCode::Char('?') if overview => {
+                    KeyCode::Char('?') => {
                         app.overlay = OverlayMode::None;
-                        app.overview.help = true;
+                        app.overlay_scroll.reset();
+                        app.help = true;
+                        app.overview.help = overview;
                     }
                     KeyCode::Left | KeyCode::Right | KeyCode::Char('h'|'l')
                         if overview && app.overview.tab == 0 && app.search_query.is_empty()
@@ -791,13 +1003,7 @@ fn run_loop(
                     KeyCode::Up | KeyCode::Char('k') if overview => app.overview.step(-1),
                     KeyCode::Down | KeyCode::Char('j') if overview => app.overview.step(1),
                     KeyCode::Esc => {
-                        if app.overlay != OverlayMode::None {
-                            app.overlay = OverlayMode::None;
-                        } else if !app.search_query.is_empty() {
-                            app.search_query.clear();
-                            app.selected = 0;
-                            if overview { Overview::rebuild(&mut app, true); }
-                        }
+                        app.handle_esc();
                     }
                     KeyCode::Char('/') => {
                         app.search_mode = true;
@@ -931,56 +1137,63 @@ fn run_loop(
                     KeyCode::Char('p') => {
                         let next = !paths.is_paused();
                         match set_queue_paused(repo, paths, next) {
-                            Err(e) => app.status_msg = format!("pause failed: {e}"),
+                            Err(e) => app.set_toast(polish::ToastKind::Err, format!("pause failed: {e}")),
                             Ok(st) => {
                                 app.queue = st;
-                                app.status_msg = if next {
-                                    "Queue paused".into()
-                                } else {
-                                    "Queue resumed".into()
-                                };
+                                app.set_toast(
+                                    if next { polish::ToastKind::Warn } else { polish::ToastKind::Ok },
+                                    if next { "Queue paused" } else { "Queue resumed" },
+                                );
                             }
                         }
                     }
                     KeyCode::Char('d') => {
-                        app.status_msg = "Draining one batch...".into();
+                        app.set_toast(polish::ToastKind::Info, "Draining one batch...");
                         terminal.draw(|f| widgets::render(f, &app))?;
                         match drain_once(repo, paths, &DrainOptions { once: true, ..Default::default() }) {
                             Ok(rep) => {
-                                app.status_msg = format!(
-                                    "Batch #{}: landed={} quarantined={}",
-                                    rep.batch_number,
-                                    rep.landed.len(),
-                                    rep.quarantined.len()
+                                let kind = if rep.quarantined.is_empty() {
+                                    polish::ToastKind::Ok
+                                } else {
+                                    polish::ToastKind::Warn
+                                };
+                                app.set_toast(
+                                    kind,
+                                    format!(
+                                        "Batch #{}: landed={} quarantined={}",
+                                        rep.batch_number,
+                                        rep.landed.len(),
+                                        rep.quarantined.len()
+                                    ),
                                 );
                             }
-                            Err(e) => app.status_msg = format!("Drain error: {e}"),
+                            Err(e) => app.set_toast(polish::ToastKind::Err, format!("Drain error: {e}")),
                         }
                         last_refresh = Instant::now() - Duration::from_secs(1);
                     }
                     KeyCode::Char('r') => {
                         if let Some(it) = app.current_item() {
                             match retry_item(repo, paths, &it.id, false) {
-                                Ok(_) => app.status_msg = format!("Re-enqueued {}", it.id),
-                                Err(e) => app.status_msg = format!("Retry failed: {e}"),
+                                Ok(_) => app.set_toast(polish::ToastKind::Ok, format!("Re-enqueued {}", it.id)),
+                                Err(e) => app.set_toast(polish::ToastKind::Err, format!("Retry failed: {e}")),
                             }
                             last_refresh = Instant::now() - Duration::from_secs(1);
                         }
                     }
                     KeyCode::Char('x') => {
                         if let Some(it) = app.current_item() {
-                            match cancel_item(repo, paths, &it.id, false) {
-                                Ok(_) => app.status_msg = format!("Cancelled {}", it.id),
-                                Err(e) => app.status_msg = format!("Cancel failed: {e}"),
-                            }
-                            last_refresh = Instant::now() - Duration::from_secs(1);
+                            let stacked = app.stacked_dependent_count(&it.id);
+                            app.pending_confirm = Some(polish::PendingConfirm {
+                                item_id: it.id,
+                                stacked_dependents: stacked,
+                            });
                         }
                     }
                     KeyCode::Char('P') => {
                         if let Some(it) = app.current_item() {
                             match bump_item_priority(repo, paths, &it.id) {
-                                Ok(p) => app.status_msg = format!("Set {} priority -> {p}", it.id),
-                                Err(e) => app.status_msg = format!("Priority update failed: {e}"),
+                                Ok(p) => app.set_toast(polish::ToastKind::Ok, format!("Set {} priority -> {p}", it.id)),
+                                Err(e) => app.set_toast(polish::ToastKind::Err, format!("Priority update failed: {e}")),
                             }
                             last_refresh = Instant::now() - Duration::from_secs(1);
                         }
@@ -1023,6 +1236,9 @@ fn run_loop(
                         }
                     }
                     _ => {}
+                }
+                if app.overlay != prev_overlay {
+                    app.overlay_scroll.reset();
                 }
                 sync_inspector_cache(&mut app, repo, paths);
             }

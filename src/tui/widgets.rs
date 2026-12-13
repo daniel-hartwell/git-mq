@@ -15,12 +15,15 @@ use super::theme::*;
 
 pub fn render(f: &mut Frame<'_>, app: &AppState) {
     app.bep_scroll.begin_frame();
+    app.overlay_scroll.begin_frame();
     if app.view == UiView::Overview {
         super::overview::render(f, app);
     } else {
         render_legacy(f, app);
     }
-    if app.overlay == OverlayMode::Decisions {
+    if app.help && app.view != UiView::Overview {
+        render_help_overlay(f, app);
+    } else if app.overlay == OverlayMode::Decisions {
         swimlanes::render_decisions_overlay(f, app);
     } else if app.overlay != OverlayMode::None {
         render_overlay(f, app);
@@ -65,7 +68,23 @@ fn render_header(f: &mut Frame<'_>, area: Rect, app: &AppState) {
         ("○ IDLE", GRAY)
     };
 
-    let header = Line::from(vec![
+    let quarantined = app
+        .queue
+        .items
+        .iter()
+        .filter(|i| i.state.is_active_failure())
+        .count();
+    let claimable = app
+        .dag
+        .nodes
+        .iter()
+        .filter(|n| {
+            n.state == LeaseState::Claimable
+                || (n.expired && !n.landed && n.state != LeaseState::Reaped)
+        })
+        .count();
+
+    let mut spans = vec![
         Span::styled(" git-mq ", Style::default().fg(BLUE).add_modifier(Modifier::BOLD)),
         Span::styled("· ", Style::default().fg(GRAY)),
         Span::styled(app.queue.repo_name.clone(), Style::default().fg(WHITE).add_modifier(Modifier::BOLD)),
@@ -74,17 +93,32 @@ fn render_header(f: &mut Frame<'_>, area: Rect, app: &AppState) {
             Style::default().fg(GRAY),
         ),
         Span::styled(daemon_label, Style::default().fg(daemon_color).add_modifier(Modifier::BOLD)),
-        Span::styled(
-            format!(
-                "   peak {}/hr · p50 {:.0}s · p99 {:.0}s · fail {:.1}%",
-                stats.peak_1h_landed,
-                stats.verify_latency.p50_secs,
-                stats.verify_latency.p99_secs,
-                stats.failure_rate * 100.0
-            ),
-            Style::default().fg(OFF_WHITE),
+    ];
+    if quarantined > 0 {
+        spans.push(Span::raw("  "));
+        spans.push(Span::styled(
+            format!(" {quarantined} QUARANTINED "),
+            Style::default().fg(SURFACE_0).bg(RED).add_modifier(Modifier::BOLD),
+        ));
+    }
+    if claimable > 0 {
+        spans.push(Span::raw("  "));
+        spans.push(Span::styled(
+            format!(" {claimable} CLAIMABLE "),
+            Style::default().fg(SURFACE_0).bg(YELLOW).add_modifier(Modifier::BOLD),
+        ));
+    }
+    spans.push(Span::styled(
+        format!(
+            "   peak {}/hr · p50 {:.0}s · p99 {:.0}s · fail {:.1}%",
+            stats.peak_1h_landed,
+            stats.verify_latency.p50_secs,
+            stats.verify_latency.p99_secs,
+            stats.failure_rate * 100.0
         ),
-    ]);
+        Style::default().fg(OFF_WHITE),
+    ));
+    let header = Line::from(spans);
     f.render_widget(Paragraph::new(header), rows[0]);
     render_rule(f, rows[1]);
 }
@@ -680,7 +714,16 @@ fn render_footer(f: &mut Frame<'_>, area: Rect, app: &AppState) {
         .split(area);
     render_rule(f, rows[0]);
 
-    let line = if app.search_mode {
+    let line = if let Some(ref confirm) = app.pending_confirm {
+        Line::from(vec![
+            Span::styled(
+                " CONFIRM ",
+                Style::default().fg(SURFACE_0).bg(RED).add_modifier(Modifier::BOLD),
+            ),
+            Span::raw(" "),
+            Span::styled(confirm.prompt(), Style::default().fg(YELLOW).add_modifier(Modifier::BOLD)),
+        ])
+    } else if app.search_mode {
         Line::from(vec![
             Span::styled(
                 " SEARCH ",
@@ -689,29 +732,61 @@ fn render_footer(f: &mut Frame<'_>, area: Rect, app: &AppState) {
             Span::styled(format!(" /{}", app.search_query), Style::default().fg(WHITE)),
             Span::styled("▏  (Enter keep · Esc clear)", Style::default().fg(GRAY)),
         ])
-    } else {
-        let filter_badge = if app.search_query.is_empty() {
-            String::new()
-        } else {
-            format!("  filter:\"{}\"", app.search_query)
-        };
-        let status = if app.status_msg.is_empty() {
-            String::new()
-        } else {
-            format!("  · {}", app.status_msg)
-        };
+    } else if let Some(toast) = app.active_toast() {
         Line::from(vec![
             Span::styled(
-                " NORMAL ",
-                Style::default().fg(SURFACE_0).bg(BLUE).add_modifier(Modifier::BOLD),
+                toast.badge(),
+                Style::default().fg(SURFACE_0).bg(toast.color()).add_modifier(Modifier::BOLD),
             ),
-            Span::styled(
-                " j/k nav · / filter · y copy · Y yank folder · d drain · r retry · x cancel · b bisect · l log · q quit",
-                Style::default().fg(GRAY),
-            ),
-            Span::styled(filter_badge, Style::default().fg(YELLOW)),
-            Span::styled(status, Style::default().fg(OFF_WHITE)),
+            Span::styled(format!(" {}", toast.msg), Style::default().fg(WHITE)),
         ])
+    } else {
+        let mut spans = vec![Span::styled(
+            " NORMAL ",
+            Style::default().fg(SURFACE_0).bg(BLUE).add_modifier(Modifier::BOLD),
+        )];
+        if !app.search_query.is_empty() {
+            spans.push(Span::styled(
+                format!(" filter:\"{}\" · Esc clear ·", app.search_query),
+                Style::default().fg(YELLOW),
+            ));
+        }
+        let pairs: &[(&str, &str)] = if app.overlay != OverlayMode::None {
+            &[
+                ("Esc", "close"),
+                ("j/k", "scroll"),
+                ("g/G", "top/end"),
+                ("Tab", "cycle"),
+                ("o", "Rex"),
+            ]
+        } else {
+            &[
+                ("j/k", "nav"),
+                ("/", "filter"),
+                ("Enter", "inspect"),
+                ("v", "view"),
+                ("B", "BEP"),
+                ("t", "trace"),
+                ("d", "drain"),
+                ("r", "retry"),
+                ("x", "cancel"),
+                ("y", "copy"),
+                ("?", "help"),
+                ("q", "quit"),
+            ]
+        };
+        let mut used: usize = spans.iter().map(Span::width).sum();
+        let max_w = area.width as usize;
+        for (k, v) in pairs {
+            let chunk_w = k.len() + v.len() + 3;
+            if used + chunk_w > max_w {
+                break;
+            }
+            spans.push(Span::styled(format!(" {k} "), Style::default().fg(OFF_WHITE)));
+            spans.push(Span::styled((*v).to_string(), Style::default().fg(GRAY)));
+            used += chunk_w;
+        }
+        Line::from(spans)
     };
     f.render_widget(Paragraph::new(line), rows[1]);
 }
@@ -729,6 +804,35 @@ fn render_vrule(f: &mut Frame<'_>, area: Rect) {
     f.render_widget(Paragraph::new(lines), area);
 }
 
+fn render_help_overlay(f: &mut Frame<'_>, app: &AppState) {
+    let area = centered_rect(72, 74, f.area());
+    f.render_widget(Clear, area);
+    let view_name = match app.view {
+        UiView::Overview => "Overview",
+        UiView::Swimlanes => "Swimlanes",
+        UiView::Classic => "Classic",
+    };
+    let mut lines = vec![Line::default()];
+    for (keys, desc) in super::polish::key_help_entries(app.view, app.overview.read_only) {
+        lines.push(Line::from(vec![
+            Span::styled(
+                format!("  {keys:<12}"),
+                Style::default().fg(BLUE).add_modifier(Modifier::BOLD),
+            ),
+            Span::styled(desc, Style::default().fg(WHITE)),
+        ]));
+    }
+    let block = Block::default()
+        .borders(Borders::ALL)
+        .border_style(Style::default().fg(GREEN))
+        .style(Style::default().bg(SURFACE_0).fg(WHITE))
+        .title(Span::styled(
+            format!(" Keyboard Shortcuts ({view_name}) [? / Esc close] "),
+            Style::default().fg(GREEN).add_modifier(Modifier::BOLD),
+        ));
+    f.render_widget(Paragraph::new(lines).wrap(Wrap { trim: false }).block(block), area);
+}
+
 fn render_overlay(f: &mut Frame<'_>, app: &AppState) {
     let area = centered_rect(86, 78, f.area());
     f.render_widget(Clear, area);
@@ -739,11 +843,20 @@ fn render_overlay(f: &mut Frame<'_>, app: &AppState) {
             .border_style(Style::default().fg(CYAN))
             .style(Style::default().bg(SURFACE_0).fg(WHITE))
             .title(Span::styled(
-                " Live Activity [Tab: git diff · Esc / Enter close] ",
+                " Live Activity [Tab: git diff · j/k scroll · Esc / Enter close] ",
                 Style::default().fg(CYAN).add_modifier(Modifier::BOLD),
             ));
         let lines = swimlanes::activity_overlay_lines(app);
-        f.render_widget(Paragraph::new(lines).wrap(Wrap { trim: false }).block(block), area);
+        let inner = block.inner(area);
+        let offset = app.overlay_scroll.record(area, inner.height as usize, lines.len());
+        f.render_widget(
+            Paragraph::new(lines)
+                .wrap(Wrap { trim: false })
+                .scroll((offset.min(u16::MAX as usize) as u16, 0))
+                .block(block),
+            area,
+        );
+        render_overlay_scroll_badge(f, area, app);
         return;
     }
 
@@ -822,8 +935,30 @@ fn render_overlay(f: &mut Frame<'_>, app: &AppState) {
         .border_style(Style::default().fg(BLUE))
         .style(Style::default().bg(SURFACE_0).fg(WHITE))
         .title(Span::styled(title, Style::default().fg(BLUE).add_modifier(Modifier::BOLD)));
-    let widget = Paragraph::new(lines).wrap(Wrap { trim: false }).block(block);
+    let inner = block.inner(area);
+    let offset = app.overlay_scroll.record(area, inner.height as usize, lines.len());
+    let widget = Paragraph::new(lines)
+        .wrap(Wrap { trim: false })
+        .scroll((offset.min(u16::MAX as usize) as u16, 0))
+        .block(block);
     f.render_widget(widget, area);
+    render_overlay_scroll_badge(f, area, app);
+}
+
+fn render_overlay_scroll_badge(f: &mut Frame<'_>, area: Rect, app: &AppState) {
+    if area.width <= 4 || area.height < 2 {
+        return;
+    }
+    if let Some(label) = app.overlay_scroll.position_label() {
+        let text = format!(" j/k · g/G  {label} ");
+        let shown = if text.len() + 2 > area.width as usize {
+            format!(" {label} ")
+        } else {
+            text
+        };
+        let border = Rect::new(area.x + 1, area.bottom() - 1, area.width - 2, 1);
+        f.render_widget(Line::styled(shown, CYAN).right_aligned(), border);
+    }
 }
 
 fn render_bep_overlay(f: &mut Frame<'_>, area: Rect, app: &AppState) {
@@ -1159,6 +1294,7 @@ mod tests {
             activity: None,
             bep: None,
             bep_scroll: Default::default(),
+            overlay_scroll: Default::default(),
             selected_batch: None,
             timeline: None,
             timeline_sort_by_dur: true,
@@ -1169,9 +1305,12 @@ mod tests {
             lane_selected: [0; 4],
             selected: 0,
             overlay: OverlayMode::None,
+            help: false,
             search_mode: false,
             search_query: String::new(),
             status_msg: "Ready".into(),
+            toast: None,
+            pending_confirm: None,
             inspected_key: Some("item:api-1".into()),
             title_cache: Some("feat(api): add rate limiting".into()),
             body_cache: "Adds per-IP token bucket.".into(),
@@ -1851,5 +1990,152 @@ mod tests {
         // Up at start of lane 2 skips empty lane 1 -> lane 0 last item (1).
         app.step_swimlane_selection(lens, -1);
         assert_eq!((app.active_lane, app.lane_selected[0]), (0, 1));
+    }
+
+    #[test]
+    fn polish_toast_confirm_and_universal_help_render_across_views() {
+        use crate::tui::overview::Overview;
+        use crate::tui::polish::{PendingConfirm, ToastKind};
+
+        let mut app = sample_app();
+        let mut term = Terminal::new(TestBackend::new(90, 24)).unwrap();
+
+        // 1. Toast renders visibly without being clipped behind key hints.
+        app.set_toast(ToastKind::Ok, "Re-enqueued api-1");
+        for view in [UiView::Classic, UiView::Swimlanes, UiView::Overview] {
+            app.view = view;
+            if view == UiView::Overview {
+                Overview::rebuild(&mut app, true);
+            }
+            term.draw(|f| render(f, &app)).unwrap();
+            let text = screen_text(&term).join("\n");
+            assert!(text.contains("OK") && text.contains("Re-enqueued api-1"), "{view:?}:\n{text}");
+        }
+
+        // 2. Inline destructive confirm renders in footer with stacked count.
+        app.pending_confirm = Some(PendingConfirm {
+            item_id: "api-1".into(),
+            stacked_dependents: 2,
+        });
+        for view in [UiView::Classic, UiView::Overview] {
+            app.view = view;
+            term.draw(|f| render(f, &app)).unwrap();
+            let text = screen_text(&term).join("\n");
+            assert!(
+                text.contains("CONFIRM") && text.contains("Cancel api-1 (+2 stacked)? [y/N]"),
+                "{view:?}:\n{text}"
+            );
+        }
+        app.pending_confirm = None;
+
+        // 3. Universal '?' help works in Swimlanes and Classic as well as Overview.
+        app.help = true;
+        for view in [UiView::Swimlanes, UiView::Classic, UiView::Overview] {
+            app.view = view;
+            term.draw(|f| render(f, &app)).unwrap();
+            let text = screen_text(&term).join("\n");
+            assert!(text.contains("Switch layout"), "{view:?}:\n{text}");
+        }
+    }
+
+    #[test]
+    fn polish_stable_selection_survives_refresh_insertions() {
+        let mut app = sample_app();
+        app.view = UiView::Classic;
+        // Select the second item ("auth-2" or stack node) and capture key.
+        app.selected = 1;
+        let key = app.selection_key().expect("selection key");
+
+        // Insert a brand-new queued item at the front of the queue (shifting indices +1).
+        let mut newcomer = app.queue.items[0].clone();
+        newcomer.id = "new-0".into();
+        newcomer.branch = "feat/new-0".into();
+        app.queue.items.insert(0, newcomer);
+
+        app.restore_selection(Some(&key));
+        assert_eq!(app.selection_key().as_deref(), Some(key.as_str()));
+        assert_eq!(app.selected, 2);
+    }
+
+    #[test]
+    fn polish_overlay_scroll_and_main_list_mouse_wheel() {
+        use crossterm::event::{KeyCode, KeyModifiers, MouseEvent, MouseEventKind};
+
+        let mut app = sample_app();
+        app.view = UiView::Classic;
+        app.overlay = OverlayMode::LiveLog;
+        app.log_cache = (1..=60)
+            .map(|i| format!("log-line-{i:02}"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        let mut term = Terminal::new(TestBackend::new(80, 20)).unwrap();
+        term.draw(|f| render(f, &app)).unwrap();
+        let top = screen_text(&term).join("\n");
+        assert!(top.contains("log-line-01"), "{top}");
+        assert!(top.contains("/ 60"), "{top}");
+
+        // Scroll to end with 'G'
+        assert!(app.overlay_scroll.handle_key(KeyCode::Char('G'), KeyModifiers::SHIFT));
+        term.draw(|f| render(f, &app)).unwrap();
+        let bottom = screen_text(&term).join("\n");
+        assert!(bottom.contains("log-line-60"), "{bottom}");
+        assert!(!bottom.contains("log-line-01"), "{bottom}");
+
+        // Close overlay and verify mouse wheel scrolls main list selection.
+        app.overlay = OverlayMode::None;
+        app.selected = 0;
+        app.handle_mouse_scroll(MouseEvent {
+            kind: MouseEventKind::ScrollDown,
+            column: 10,
+            row: 10,
+            modifiers: KeyModifiers::NONE,
+        });
+        assert_eq!(app.selected, 1);
+    }
+
+    #[test]
+    fn polish_attention_pills_adaptive_poll_and_esc_cascade() {
+        use crate::tui::overview::Overview;
+        use crate::tui::polish::{PendingConfirm, ACTIVE_POLL_INTERVAL, IDLE_POLL_INTERVAL};
+
+        let mut app = sample_app();
+        // Idle when nothing is testing and no active_batch.
+        assert_eq!(app.poll_interval(), IDLE_POLL_INTERVAL);
+        app.queue.items[0].state = ItemState::Testing;
+        assert_eq!(app.poll_interval(), ACTIVE_POLL_INTERVAL);
+
+        // Attention pills in header: sample_app has 1 quarantined item; mark a node claimable.
+        app.dag.nodes[1].state = LeaseState::Claimable;
+        let mut term = Terminal::new(TestBackend::new(120, 24)).unwrap();
+        app.view = UiView::Classic;
+        term.draw(|f| render(f, &app)).unwrap();
+        let classic = screen_text(&term).join("\n");
+        assert!(classic.contains("1 QUARANTINED"), "{classic}");
+        assert!(classic.contains("1 CLAIMABLE"), "{classic}");
+
+        app.view = UiView::Overview;
+        Overview::rebuild(&mut app, true);
+        term.draw(|f| render(f, &app)).unwrap();
+        let ov = screen_text(&term).join("\n");
+        assert!(ov.contains("1 failed") && ov.contains("1 claimable"), "{ov}");
+
+        // Esc cascade unwinds one layer per call.
+        app.pending_confirm = Some(PendingConfirm {
+            item_id: "api-1".into(),
+            stacked_dependents: 0,
+        });
+        app.help = true;
+        app.overlay = OverlayMode::LiveLog;
+        app.search_query = "api".into();
+
+        assert!(app.handle_esc());
+        assert!(app.pending_confirm.is_none() && app.help);
+        assert!(app.handle_esc());
+        assert!(!app.help && app.overlay == OverlayMode::LiveLog);
+        assert!(app.handle_esc());
+        assert!(app.overlay == OverlayMode::None && app.search_query == "api");
+        assert!(app.handle_esc());
+        assert!(app.search_query.is_empty());
+        assert!(!app.handle_esc());
     }
 }

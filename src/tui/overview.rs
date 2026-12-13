@@ -218,12 +218,24 @@ fn header(f: &mut Frame<'_>, area: Rect, app: &AppState) {
     } else {
         ("Idle", GREEN)
     };
+    let claimable = app
+        .dag
+        .nodes
+        .iter()
+        .filter(|n| {
+            n.state == LeaseState::Claimable
+                || (n.expired && !n.landed && n.state != LeaseState::Reaped)
+        })
+        .count();
     let mut right = vec![];
     if ui.read_only && width >= 60 {
         right.push(span("read only    ", OFF_WHITE));
     }
     if failures > 0 {
         right.push(bold(format!("{failures} failed   "), RED));
+    }
+    if claimable > 0 && width >= 72 {
+        right.push(bold(format!("{claimable} claimable   "), YELLOW));
     }
     if !app.flywheel.decisions.is_empty() && width >= 75 {
         right.push(span(
@@ -647,12 +659,20 @@ fn footer(f: &mut Frame<'_>, area: Rect, app: &AppState) {
         Some(LaneEntry::Item(_) | LaneEntry::Worktree(..)) => "diff",
         _ => "details",
     };
-    let line = if app.overlay != super::OverlayMode::None {
+    let line = if let Some(ref confirm) = app.pending_confirm {
+        Line::from(vec![
+            bold(" CONFIRM ", SURFACE_0).bg(RED),
+            span(" ", WHITE),
+            bold(confirm.prompt(), YELLOW),
+        ])
+    } else if app.overlay != super::OverlayMode::None {
         Line::from(vec![
             bold("  Esc ", GREEN),
             span("back   ", WHITE),
             bold("Tab ", GREEN),
             span("next   ", WHITE),
+            bold("j/k ", GREEN),
+            span("scroll   ", WHITE),
             bold("o ", GREEN),
             span("Rex   ", WHITE),
             span(&app.status_msg, YELLOW),
@@ -664,9 +684,12 @@ fn footer(f: &mut Frame<'_>, area: Rect, app: &AppState) {
             bold("▏", GREEN),
             span("   Enter keep   Esc clear", OFF_WHITE),
         ])
-    } else if !app.status_msg.is_empty() {
-        Line::from(bold(format!("  {}", app.status_msg), YELLOW))
-    } else if ui.help || ui.expanded {
+    } else if let Some(toast) = app.active_toast() {
+        Line::from(vec![
+            bold(toast.badge(), SURFACE_0).bg(toast.color()),
+            span(format!(" {}", toast.msg), WHITE),
+        ])
+    } else if app.help || ui.help || ui.expanded {
         Line::from(bold("  Esc  back", GREEN))
     } else {
         let mut hints = vec![bold(" NORMAL ", SURFACE_0).bg(BLUE)];
@@ -730,41 +753,16 @@ pub(super) fn render(f: &mut Frame<'_>, app: &AppState) {
     footer(f, foot, app);
     if app.overview.expanded {
         detail(f, body, app);
-    } else if app.overview.help {
+    } else if app.help || app.overview.help {
         let mut lines = vec![
-            Line::from(bold("Keyboard shortcuts", GREEN)),
+            Line::from(bold("Keyboard shortcuts (Overview)", GREEN)),
             Line::default(),
         ];
-        for (keys, desc) in [
-            ("1–5", "Choose section"),
-            ("← →", "Jump between stages"),
-            ("g", "Live or latest submission"),
-            ("B  t", "Batch BEP or timeline"),
-            ("PgUp PgDn", "Scroll BEP results"),
-            ("↑ ↓  j k", "Move selection"),
-            ("Home End", "First or last"),
-            ("/  Esc", "Filter or clear"),
-            ("Enter", "Inspect selection"),
-            ("i", "Expand details"),
-            ("Tab", "Cycle open inspector"),
-            ("L  b", "Log or bisect tree"),
-            ("f  D", "Failure or decisions"),
-            ("y  Y", "Copy command or folder"),
-            ("o  O", "Rex or trace viewer"),
-            ("v", "Switch layout"),
-            ("q", "Quit"),
-        ] {
+        for (keys, desc) in super::polish::key_help_entries(super::UiView::Overview, app.overview.read_only) {
             lines.push(Line::from(vec![
                 bold(format!("{keys:<12}"), BLUE),
                 span(desc, WHITE),
             ]));
-        }
-        if !app.overview.read_only {
-            lines.push(Line::from(span(
-                "p pause/resume   d drain   P priority",
-                YELLOW,
-            )));
-            lines.push(Line::from(span("r retry   x cancel", YELLOW)));
         }
         f.render_widget(
             Paragraph::new(lines).wrap(Wrap { trim: false }),
