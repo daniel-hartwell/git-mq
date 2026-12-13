@@ -114,11 +114,20 @@ fn board(f: &mut Frame<'_>, area: Rect, app: &AppState) {
             lines.push(Line::from(span(format!(" {one}"), GRAY)));
             lines.push(Line::from(span(format!(" {two}"), GRAY)));
         } else {
+            let inner = block.inner(col);
             let height = main.height.saturating_sub(2) as usize;
             let stride = if height >= 6 { 2 } else { 1 };
             let slots = (height / stride).max(1);
             let start = active.unwrap_or(0).saturating_sub(slots - 1);
-            for (index, e) in entries.iter().skip(start).take(slots) {
+            for (slot_i, (index, e)) in entries.iter().skip(start).take(slots).enumerate() {
+                let y = inner.y.saturating_add((slot_i * stride) as u16);
+                let h = (stride as u16).min(inner.bottom().saturating_sub(y));
+                if h > 0 && inner.width > 0 {
+                    app.click_map.push(
+                        Rect::new(inner.x, y, inner.width, h),
+                        crate::tui::polish::ClickTarget::OverviewRow(*index),
+                    );
+                }
                 let selected = *index == ui.index;
                 let row = describe(app, e, now);
                 let glyph = match e {
@@ -180,6 +189,7 @@ fn board(f: &mut Frame<'_>, area: Rect, app: &AppState) {
         .find(|(i, _)| *i == ui.index)
         .or(columns[4].first())
     {
+        app.click_map.push(failed, crate::tui::polish::ClickTarget::OverviewRow(*i));
         let row = describe(app, e, now);
         bar(
             f,

@@ -16,6 +16,7 @@ use super::theme::*;
 pub fn render(f: &mut Frame<'_>, app: &AppState) {
     app.bep_scroll.begin_frame();
     app.overlay_scroll.begin_frame();
+    app.click_map.begin_frame();
     if app.view == UiView::Overview {
         super::overview::render(f, app);
     } else {
@@ -230,18 +231,27 @@ fn render_queue_tree(f: &mut Frame<'_>, area: Rect, app: &AppState) {
     let stacks = app.ordered_stack_nodes();
 
     let mut rows: Vec<ListItem<'_>> = Vec::new();
+    let mut row_targets: Vec<Option<usize>> = Vec::new();
+    let mut row_idx: usize = 0;
 
     push_section(&mut rows, "QUEUED / ACTIVE", queued.len(), BLUE);
+    row_targets.push(None);
     for item in queued {
         rows.push(render_item_row(item, selected_item_id));
+        row_targets.push(Some(row_idx));
+        row_idx += 1;
     }
 
     push_section(&mut rows, "QUARANTINED", quarantined.len(), RED);
+    row_targets.push(None);
     for item in quarantined {
         rows.push(render_item_row(item, selected_item_id));
+        row_targets.push(Some(row_idx));
+        row_idx += 1;
     }
 
     push_section(&mut rows, "WORKTREES", stacks.len() + app.extra_worktrees.len(), PURPLE);
+    row_targets.push(None);
     for (node, indent, is_last, depth) in &stacks {
         rows.push(render_stack_row(
             node,
@@ -250,6 +260,8 @@ fn render_queue_tree(f: &mut Frame<'_>, area: Rect, app: &AppState) {
             *depth,
             selected_stack_name == Some(node.name.as_str()),
         ));
+        row_targets.push(Some(row_idx));
+        row_idx += 1;
     }
 
     for e in &app.extra_worktrees {
@@ -264,11 +276,29 @@ fn render_queue_tree(f: &mut Frame<'_>, area: Rect, app: &AppState) {
             Span::styled(e.name.clone(), Style::default().fg(OFF_WHITE)),
             Span::styled(format!("  {}", e.label()), Style::default().fg(GRAY)),
         ])));
+        row_targets.push(None);
     }
 
     push_section(&mut rows, "RECENT LANDED", landed.len(), GREEN);
+    row_targets.push(None);
     for item in landed {
         rows.push(render_item_row(item, selected_item_id));
+        row_targets.push(Some(row_idx));
+        row_idx += 1;
+    }
+
+    let mut y = area.y;
+    for (item, target) in rows.iter().zip(row_targets.iter()) {
+        let h = item.height() as u16;
+        if let Some(idx) = target {
+            if y < area.bottom() && h > 0 && area.width > 0 {
+                app.click_map.push(
+                    Rect::new(area.x, y, area.width, h.min(area.bottom().saturating_sub(y))),
+                    super::polish::ClickTarget::ClassicRow(*idx),
+                );
+            }
+        }
+        y = y.saturating_add(h);
     }
 
     f.render_widget(List::new(rows), area);
@@ -806,6 +836,7 @@ fn render_vrule(f: &mut Frame<'_>, area: Rect) {
 
 fn render_help_overlay(f: &mut Frame<'_>, app: &AppState) {
     let area = centered_rect(72, 74, f.area());
+    app.click_map.set_modal(area);
     f.render_widget(Clear, area);
     let view_name = match app.view {
         UiView::Overview => "Overview",
@@ -835,6 +866,7 @@ fn render_help_overlay(f: &mut Frame<'_>, app: &AppState) {
 
 fn render_overlay(f: &mut Frame<'_>, app: &AppState) {
     let area = centered_rect(86, 78, f.area());
+    app.click_map.set_modal(area);
     f.render_widget(Clear, area);
 
     if app.overlay == OverlayMode::Activity {
@@ -1295,6 +1327,7 @@ mod tests {
             bep: None,
             bep_scroll: Default::default(),
             overlay_scroll: Default::default(),
+            click_map: Default::default(),
             selected_batch: None,
             timeline: None,
             timeline_sort_by_dur: true,
@@ -2137,5 +2170,68 @@ mod tests {
         assert!(app.handle_esc());
         assert!(app.search_query.is_empty());
         assert!(!app.handle_esc());
+    }
+
+    #[test]
+    fn polish_mouse_clicks_select_tabs_rows_lanes_double_click_and_dismiss_modals() {
+        use std::time::{Duration, Instant};
+        use crate::tui::overview::Overview;
+
+        let mut app = sample_app();
+        let mut term = Terminal::new(TestBackend::new(120, 28)).unwrap();
+
+        // 1. Overview: click tab "2 Queue" switches tab from 0 -> 1.
+        app.view = UiView::Overview;
+        Overview::rebuild(&mut app, true);
+        term.draw(|f| render(f, &app)).unwrap();
+        let tab_line = screen_text(&term)[1].clone();
+        let queue_col = tab_line.find("2 Queue").expect("Queue tab") as u16 + 1;
+        let t0 = Instant::now();
+        assert!(app.handle_left_click(queue_col, 1, t0));
+        assert_eq!(app.overview.tab, 1);
+
+        // 2. Overview list: click second row in the left list pane selects index 1; double-click opens inspector.
+        term.draw(|f| render(f, &app)).unwrap();
+        let rows = screen_text(&term);
+        let second_row = rows
+            .iter()
+            .position(|l| {
+                let left: String = l.chars().take(60).collect();
+                left.contains("feat/api") || left.contains("api-1") || left.contains("rate limiting")
+            })
+            .expect("second list row") as u16;
+        assert!(app.handle_left_click(6, second_row, t0 + Duration::from_secs(1)));
+        assert_eq!(app.overview.index, 1);
+        assert_eq!(app.overlay, OverlayMode::None);
+        assert!(app.handle_left_click(6, second_row, t0 + Duration::from_millis(1150)));
+        assert_ne!(app.overlay, OverlayMode::None);
+
+        // 3. Clicking outside the open overlay dismisses it.
+        term.draw(|f| render(f, &app)).unwrap();
+        assert!(app.handle_left_click(0, 0, t0 + Duration::from_secs(2)));
+        assert_eq!(app.overlay, OverlayMode::None);
+
+        // 4. Swimlanes: clicking a lane column switches active_lane.
+        app.view = UiView::Swimlanes;
+        app.active_lane = 0;
+        term.draw(|f| render(f, &app)).unwrap();
+        // Column 1 (WORKTREES) starts at 25% of width 120 -> x = 35, y = 8.
+        assert!(app.handle_left_click(35, 8, t0 + Duration::from_secs(3)));
+        assert_eq!(app.active_lane, 1);
+
+        // 5. Classic: clicking a row selects it.
+        app.view = UiView::Classic;
+        app.selected = 0;
+        term.draw(|f| render(f, &app)).unwrap();
+        let classic = screen_text(&term);
+        let q_row = classic
+            .iter()
+            .position(|l| {
+                let left: String = l.chars().take(60).collect();
+                left.contains("feat/auth") || left.contains("broken token")
+            })
+            .expect("quarantined row") as u16;
+        assert!(app.handle_left_click(5, q_row, t0 + Duration::from_secs(4)));
+        assert_eq!(app.selected, 1);
     }
 }

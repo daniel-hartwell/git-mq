@@ -350,6 +350,7 @@ pub struct AppState {
     pub bep: Option<bep::BepSnapshot>,
     bep_scroll: bep_scroll::BepScroll,
     overlay_scroll: polish::OverlayScroll,
+    click_map: polish::ClickMap,
     /// Lazily-loaded Waterfall Timeline (loaded on-demand ONLY when viewing Timeline).
     pub timeline: Option<timeline::Timeline>,
     /// Waterfall sort mode: `true` = by duration descending, `false` = by start time ascending.
@@ -512,6 +513,123 @@ impl AppState {
             return true;
         }
         false
+    }
+
+    pub fn open_selected_inspector(&mut self) {
+        let overview = self.view == UiView::Overview;
+        let is_verifying_or_quarantined = self
+            .current_item()
+            .is_some_and(|it| matches!(it.state, ItemState::Testing | ItemState::Quarantined(_)))
+            || (self.view == UiView::Swimlanes && self.active_lane == 2);
+        self.overlay = match self.overlay {
+            OverlayMode::None
+                if overview
+                    && self
+                        .current_item()
+                        .is_some_and(|it| it.state.is_active_failure()) =>
+            {
+                OverlayMode::FailureJson
+            }
+            OverlayMode::None if overview && self.current_row().is_none() => {
+                self.overview.expanded = self.overview.current().is_some();
+                OverlayMode::None
+            }
+            OverlayMode::None if is_verifying_or_quarantined => {
+                if self.bep.is_some() {
+                    OverlayMode::LiveBep
+                } else {
+                    OverlayMode::LiveLog
+                }
+            }
+            OverlayMode::None if self.current_activity_log().is_some() => OverlayMode::Activity,
+            OverlayMode::None => OverlayMode::DiffPreview,
+            OverlayMode::FailureJson
+            | OverlayMode::Activity
+            | OverlayMode::DiffPreview
+            | OverlayMode::LiveLog
+            | OverlayMode::LiveBep
+            | OverlayMode::Timeline => OverlayMode::None,
+            _ => OverlayMode::DiffPreview,
+        };
+        self.overlay_scroll.reset();
+    }
+
+    pub fn handle_mouse(&mut self, mouse: crossterm::event::MouseEvent) -> bool {
+        use crossterm::event::{MouseButton, MouseEventKind};
+        match mouse.kind {
+            MouseEventKind::ScrollUp | MouseEventKind::ScrollDown => {
+                self.handle_mouse_scroll(mouse);
+                true
+            }
+            MouseEventKind::Down(MouseButton::Left) => {
+                self.handle_left_click(mouse.column, mouse.row, Instant::now())
+            }
+            _ => false,
+        }
+    }
+
+    pub fn handle_left_click(&mut self, col: u16, row: u16, now: Instant) -> bool {
+        use polish::ClickTarget;
+
+        // Clicking outside an open modal / overlay dismisses it cleanly.
+        if self.help || self.overview.help || self.overlay != OverlayMode::None {
+            if self.click_map.is_outside_modal(col, row) {
+                self.help = false;
+                self.overview.help = false;
+                self.overlay = OverlayMode::None;
+                self.overlay_scroll.reset();
+                return true;
+            }
+            return false;
+        }
+        if self.overview.expanded {
+            self.overview.expanded = false;
+            return true;
+        }
+        let Some(target) = self.click_map.hit(col, row) else {
+            return false;
+        };
+        self.clear_toast();
+        let is_double = self.click_map.record_click(target, now);
+        match target {
+            ClickTarget::OverviewTab(tab) => {
+                if self.view == UiView::Overview && tab < 5 {
+                    self.overview.tab = tab;
+                    Overview::rebuild(self, true);
+                }
+            }
+            ClickTarget::OverviewRow(idx) => {
+                if self.view == UiView::Overview {
+                    self.overview.set_index(idx);
+                    if is_double {
+                        self.open_selected_inspector();
+                    }
+                }
+            }
+            ClickTarget::Swimlane { lane, row } => {
+                if self.view == UiView::Swimlanes && lane < 4 {
+                    self.active_lane = lane;
+                    if let Some(r) = row {
+                        self.lane_selected[lane] = r;
+                        if is_double {
+                            self.open_selected_inspector();
+                        }
+                    }
+                }
+            }
+            ClickTarget::ClassicRow(idx) => {
+                if self.view == UiView::Classic {
+                    let len = self.selectable_rows().len();
+                    if len > 0 {
+                        self.selected = idx.min(len - 1);
+                        if is_double {
+                            self.open_selected_inspector();
+                        }
+                    }
+                }
+            }
+        }
+        true
     }
 
     pub fn handle_mouse_scroll(&mut self, mouse: crossterm::event::MouseEvent) {
@@ -742,47 +860,126 @@ pub fn run_tui(repo: &GitRepo, paths: &MqPaths) -> Result<()> {
     res
 }
 
-fn sync_inspector_cache(app: &mut AppState, repo: &GitRepo, paths: &MqPaths) {
+fn needs_diff(app: &AppState) -> bool {
+    app.overlay == OverlayMode::DiffPreview || app.view == UiView::Classic
+}
+
+/// Fast zero-subprocess inspector sync: immediately serves memoized commit/diff
+/// data (and in-memory `QueueItem.title`) so arrow-key navigation stays instant.
+/// Returns `true` when background/debounced `git` metadata or diff is still needed.
+fn sync_inspector_fast(app: &mut AppState, memo: &polish::InspectorMemo, paths: &MqPaths) -> bool {
     let curr = app.current_row();
+    let want_diff = needs_diff(app);
     let key = match &curr {
         Some(SelectableRow::Item(it)) => Some(format!("item:{}:{}", it.id, it.state.label())),
         Some(SelectableRow::Stack(n)) => Some(format!("stack:{}", n.name)),
         None => None,
     };
-    if key == app.inspected_key {
-        return;
+    let same_key = key == app.inspected_key;
+    if !same_key {
+        app.inspected_key = key;
     }
-    app.inspected_key = key;
     match curr {
         Some(SelectableRow::Item(it)) => {
-            let (title, body) = repo.commit_title_and_body(&it.sha);
-            app.title_cache = title.or_else(|| it.title.clone());
-            app.body_cache = body;
-            app.failure_cache = if it.state.is_active_failure() {
-                inspect::read_failure_card(paths, Some(&it))
+            let mut missing = false;
+            if let Some((title, body)) = memo.get_commit(&it.sha) {
+                app.title_cache = title.clone().or_else(|| it.title.clone());
+                app.body_cache = body.clone();
             } else {
-                String::new()
-            };
-            app.diff_cache = repo
-                .show_diff_summary(&it.sha)
-                .unwrap_or_else(|e| format!("unable to load diff: {e}"));
+                app.title_cache = it.title.clone();
+                app.body_cache.clear();
+                missing = true;
+            }
+            if !same_key {
+                app.failure_cache = if it.state.is_active_failure() {
+                    inspect::read_failure_card(paths, Some(&it))
+                } else {
+                    String::new()
+                };
+            }
+            if want_diff {
+                if let Some(diff) = memo.get_diff(&it.sha) {
+                    app.diff_cache = diff.clone();
+                } else {
+                    app.diff_cache.clear();
+                    missing = true;
+                }
+            } else if !same_key {
+                app.diff_cache.clear();
+            }
+            missing
         }
         Some(SelectableRow::Stack(node)) => {
-            let (title, body) = repo.commit_title_and_body(&node.branch);
-            app.title_cache = title;
-            app.body_cache = body;
+            let mut missing = false;
+            if let Some((title, body)) = memo.get_commit(&node.branch) {
+                app.title_cache = title.clone();
+                app.body_cache = body.clone();
+            } else {
+                app.title_cache = None;
+                app.body_cache.clear();
+                missing = true;
+            }
             app.failure_cache.clear();
-            app.diff_cache = repo
-                .show_diff_summary(&node.branch)
-                .unwrap_or_else(|e| format!("unable to load branch diff: {e}"));
+            if want_diff {
+                if let Some(diff) = memo.get_diff(&node.branch) {
+                    app.diff_cache = diff.clone();
+                } else {
+                    app.diff_cache.clear();
+                    missing = true;
+                }
+            } else if !same_key {
+                app.diff_cache.clear();
+            }
+            missing
         }
         None => {
             app.title_cache = None;
             app.body_cache.clear();
             app.failure_cache.clear();
             app.diff_cache.clear();
+            false
         }
     }
+}
+
+/// Runs only the missing `git show` subprocesses for the currently selected item
+/// and stores them in `memo` for future instant hits.
+fn sync_inspector_git(
+    app: &mut AppState,
+    memo: &mut polish::InspectorMemo,
+    repo: &GitRepo,
+    paths: &MqPaths,
+) {
+    let curr = app.current_row();
+    let want_diff = needs_diff(app);
+    match curr {
+        Some(SelectableRow::Item(it)) => {
+            if memo.get_commit(&it.sha).is_none() {
+                let (title, body) = repo.commit_title_and_body(&it.sha);
+                memo.insert_commit(it.sha.clone(), (title, body));
+            }
+            if want_diff && memo.get_diff(&it.sha).is_none() {
+                let diff = repo
+                    .show_diff_summary(&it.sha)
+                    .unwrap_or_else(|e| format!("unable to load diff: {e}"));
+                memo.insert_diff(it.sha.clone(), diff);
+            }
+        }
+        Some(SelectableRow::Stack(node)) => {
+            if memo.get_commit(&node.branch).is_none() {
+                let (title, body) = repo.commit_title_and_body(&node.branch);
+                memo.insert_commit(node.branch.clone(), (title, body));
+            }
+            if want_diff && memo.get_diff(&node.branch).is_none() {
+                let diff = repo
+                    .show_diff_summary(&node.branch)
+                    .unwrap_or_else(|e| format!("unable to load branch diff: {e}"));
+                memo.insert_diff(node.branch.clone(), diff);
+            }
+        }
+        None => {}
+    }
+    let _ = sync_inspector_fast(app, memo, paths);
 }
 
 fn run_loop(
@@ -801,6 +998,7 @@ fn run_loop(
         bep: None,
         bep_scroll: Default::default(),
         overlay_scroll: Default::default(),
+        click_map: Default::default(),
         selected_batch: None,
         timeline: None,
         timeline_sort_by_dur: true,
@@ -832,6 +1030,8 @@ fn run_loop(
     let mut batches = batch::BatchReader::default();
     let mut initial = true;
     let mut last_activity = Instant::now() - Duration::from_secs(60);
+    let mut inspector_memo = polish::InspectorMemo::default();
+    let mut inspector_dirty_since: Option<Instant> = None;
 
     loop {
         let refresh = last_refresh.elapsed() >= Duration::from_millis(500);
@@ -857,7 +1057,11 @@ fn run_loop(
             } else {
                 app.restore_selection(prev_key.as_deref());
             }
-            sync_inspector_cache(&mut app, repo, paths);
+            if sync_inspector_fast(&mut app, &inspector_memo, paths) {
+                inspector_dirty_since.get_or_insert_with(Instant::now);
+            } else {
+                inspector_dirty_since = None;
+            }
             let want = match app.current_row() {
                 Some(SelectableRow::Stack(n)) => {
                     n.meta.activity_log.clone().map(|p| (n.name.clone(), p))
@@ -878,369 +1082,503 @@ fn run_loop(
             last_refresh = Instant::now();
         }
 
+        if let Some(dirty_at) = inspector_dirty_since {
+            if app.overlay == OverlayMode::DiffPreview
+                || dirty_at.elapsed() >= polish::INSPECTOR_DEBOUNCE
+            {
+                sync_inspector_git(&mut app, &mut inspector_memo, repo, paths);
+                inspector_dirty_since = None;
+            }
+        }
+
         batches.sync(&mut app,paths,refresh);
         terminal.draw(|f| widgets::render(f, &app))?;
 
-        let poll_timeout = app
+        let mut poll_timeout = app
             .poll_interval()
             .min(Duration::from_millis(500).saturating_sub(last_refresh.elapsed()));
+        if let Some(dirty_at) = inspector_dirty_since {
+            let rem = polish::INSPECTOR_DEBOUNCE.saturating_sub(dirty_at.elapsed());
+            poll_timeout = poll_timeout.min(rem);
+        }
         if event::poll(poll_timeout)? {
-            let event = event::read()?;
-            if let Event::Mouse(mouse) = event {
-                app.handle_mouse_scroll(mouse);
-            }
-            if let Event::Key(key) = event {
-                if key.kind != KeyEventKind::Press {
-                    continue;
-                }
-                if let Some(confirm) = app.pending_confirm.take() {
-                    match key.code {
-                        KeyCode::Char('y' | 'Y') | KeyCode::Enter => {
-                            match cancel_item(repo, paths, &confirm.item_id, false) {
-                                Ok(_) => app.set_toast(
-                                    polish::ToastKind::Ok,
-                                    format!("Cancelled {}", confirm.item_id),
-                                ),
-                                Err(e) => app.set_toast(
-                                    polish::ToastKind::Err,
-                                    format!("Cancel failed: {e}"),
-                                ),
-                            }
-                            last_refresh = Instant::now() - Duration::from_secs(1);
-                        }
-                        _ => {
-                            app.set_toast(polish::ToastKind::Info, "Cancel aborted");
-                        }
-                    }
-                    sync_inspector_cache(&mut app, repo, paths);
-                    continue;
-                }
-                if app.overview.expanded {
-                    match key.code {
-                        KeyCode::Char('q') => break,
-                        KeyCode::Esc | KeyCode::Enter | KeyCode::Char('i') => app.overview.expanded = false,
-                        _ => {}
-                    }
-                    continue;
-                }
-                if app.help || app.overview.help {
-                    match key.code {
-                        KeyCode::Char('q') => break,
-                        KeyCode::Esc | KeyCode::Char('?') => {
-                            app.help = false;
-                            app.overview.help = false;
-                        }
-                        _ => {}
-                    }
-                    continue;
-                }
-                if app.search_mode {
-                    match key.code {
-                        KeyCode::Esc => {
-                            app.handle_esc();
-                        }
-                        KeyCode::Enter => {
-                            app.search_mode = false;
-                        }
-                        KeyCode::Backspace => {
-                            app.search_query.pop();
-                            app.selected = 0;
-                        }
-                        KeyCode::Char(c) => {
-                            app.search_query.push(c);
-                            app.selected = 0;
-                        }
-                        _ => {}
-                    }
-                    if app.view == UiView::Overview && key.code != KeyCode::Enter && key.code != KeyCode::Esc {
-                        Overview::rebuild(&mut app, true);
-                    }
-                    sync_inspector_cache(&mut app, repo, paths);
-                    continue;
-                }
-                if app.overlay != OverlayMode::None
-                    && app.overlay != OverlayMode::LiveBep
-                    && app.overlay_scroll.handle_key(key.code, key.modifiers)
-                {
-                    continue;
-                }
-                if app.scroll_bep(key.code) {
-                    continue;
-                }
-                app.clear_toast();
-                if app.overview.read_only && matches!(key.code, KeyCode::Char('p' | 'd' | 'r' | 'x' | 'P')) {
-                    app.set_toast(polish::ToastKind::Warn, "Read only · queue changes disabled");
-                    continue;
-                }
-                let overview = app.view == UiView::Overview;
-                let prev_overlay = app.overlay;
-                match key.code {
-                    KeyCode::Char('q') => break,
-                    KeyCode::Char('i') if overview && app.overlay == OverlayMode::None => {
-                        app.overview.expanded = app.overview.current().is_some();
-                    }
-                    KeyCode::Char('?') => {
-                        app.overlay = OverlayMode::None;
-                        app.overlay_scroll.reset();
-                        app.help = true;
-                        app.overview.help = overview;
-                    }
-                    KeyCode::Left | KeyCode::Right | KeyCode::Char('h'|'l')
-                        if overview && app.overview.tab == 0 && app.search_query.is_empty()
-                        && app.overlay == OverlayMode::None => {
-                        app.overview.move_stage(matches!(key.code, KeyCode::Right | KeyCode::Char('l')));
-                    }
-                    KeyCode::Char('1'..='5') | KeyCode::Left | KeyCode::Right | KeyCode::Char('h'|'l') if overview && app.overlay == OverlayMode::None => {
-                        app.overview.tab = match key.code {
-                            KeyCode::Char(c @ '1'..='5') => c as usize - '1' as usize,
-                            KeyCode::Left | KeyCode::Char('h') => (app.overview.tab + 4) % 5,
-                            _ => (app.overview.tab+1) % 5,
-                        };
-                        Overview::rebuild(&mut app, true);
-                    }
-                    KeyCode::Home if overview => app.overview.index = 0,
-                    KeyCode::End if overview => app.overview.step(isize::MAX),
-                    KeyCode::Up | KeyCode::Char('k') if overview => app.overview.step(-1),
-                    KeyCode::Down | KeyCode::Char('j') if overview => app.overview.step(1),
-                    KeyCode::Esc => {
-                        app.handle_esc();
-                    }
-                    KeyCode::Char('/') => {
-                        app.search_mode = true;
-                        app.overlay = OverlayMode::None;
-                    }
-                    KeyCode::Char('v') => {
-                        app.view = match app.view {
-                            UiView::Swimlanes => UiView::Classic,
-                            UiView::Classic => UiView::Overview,
-                            UiView::Overview => UiView::Swimlanes,
-                        };
-                        app.overlay = OverlayMode::None;
-                        if app.view == UiView::Overview { Overview::rebuild(&mut app, false); }
-                    }
-                    KeyCode::Char('D') => {
-                        app.overlay = toggle(app.overlay, OverlayMode::Decisions);
-                    }
-                    KeyCode::Left | KeyCode::Char('h') if app.view == UiView::Swimlanes => {
-                        app.active_lane = app.active_lane.saturating_sub(1);
-                    }
-                    KeyCode::Right | KeyCode::Char('l') if app.view == UiView::Swimlanes && app.overlay == OverlayMode::None => {
-                        app.active_lane = (app.active_lane + 1).min(3);
-                    }
-                    KeyCode::Up | KeyCode::Char('k') => {
-                        if app.view == UiView::Swimlanes {
-                            let lanes = swimlanes::build_lanes(&app);
-                            let lens = [lanes[0].len(), lanes[1].len(), lanes[2].len(), lanes[3].len()];
-                            app.step_swimlane_selection(lens, -1);
+            let mut quit = false;
+            let mut processed = 0usize;
+            while processed < 32 {
+                let event = event::read()?;
+                processed += 1;
+                if let Event::Mouse(mouse) = event {
+                    if app.handle_mouse(mouse) {
+                        if sync_inspector_fast(&mut app, &inspector_memo, paths) {
+                            inspector_dirty_since = Some(Instant::now());
                         } else {
-                            app.selected = app.selected.saturating_sub(1);
+                            inspector_dirty_since = None;
                         }
                     }
-                    KeyCode::Down | KeyCode::Char('j') => {
-                        if app.view == UiView::Swimlanes {
-                            let lanes = swimlanes::build_lanes(&app);
-                            let lens = [lanes[0].len(), lanes[1].len(), lanes[2].len(), lanes[3].len()];
-                            app.step_swimlane_selection(lens, 1);
-                        } else {
-                            let len = app.selectable_rows().len();
-                            if len > 0 {
-                                app.selected = (app.selected + 1).min(len - 1);
-                            }
-                        }
-                    }
-                    KeyCode::Char('g') if overview => {
-                        app.overlay = OverlayMode::None;
-                        app.search_query.clear();
-                        app.overview.tab = 0;
-                        Overview::rebuild(&mut app, true);
-                        if !app.overview.jump_to_batch() {
-                            app.status_msg = "No verifying or landed submission".into();
-                        }
-                    }
-                    KeyCode::Char('B'|'t'|'L'|'O') if app.selected_batch.is_none() => {
-                        app.status_msg = "No batch for this selection · g jumps to live or latest".into();
-                    }
-                    KeyCode::Char('B') => {
-                        app.overlay = toggle(app.overlay, OverlayMode::LiveBep);
-                    }
-                    KeyCode::Char('t') => {
-                        app.overlay = toggle(app.overlay, OverlayMode::Timeline);
-                    }
-                    KeyCode::Char('b') => {
-                        app.overlay = toggle(app.overlay, OverlayMode::BisectTree);
-                    }
-                    KeyCode::Char('l' | 'L') => {
-                        app.overlay = toggle(app.overlay, OverlayMode::LiveLog);
-                    }
-                    KeyCode::Char('f') => {
-                        app.overlay = toggle(app.overlay, OverlayMode::FailureJson);
-                        app.failure_cache = inspect::read_failure_card(paths, app.current_item().as_ref());
-                    }
-                    KeyCode::Enter => {
-                        let is_verifying_or_quarantined = app
-                            .current_item()
-                            .is_some_and(|it| matches!(it.state, ItemState::Testing | ItemState::Quarantined(_)))
-                            || (app.view == UiView::Swimlanes && app.active_lane == 2);
-                        app.overlay = match app.overlay {
-                            OverlayMode::None if overview && app.current_item().is_some_and(|it| it.state.is_active_failure()) => OverlayMode::FailureJson,
-                            OverlayMode::None if overview && app.current_row().is_none() => {
-                                app.overview.expanded = app.overview.current().is_some();
-                                OverlayMode::None
-                            }
-                            OverlayMode::None if is_verifying_or_quarantined => {
-                                if app.bep.is_some() {
-                                    OverlayMode::LiveBep
-                                } else {
-                                    OverlayMode::LiveLog
+                } else if let Event::Key(key) = event {
+                    if key.kind == KeyEventKind::Press {
+                        if let Some(confirm) = app.pending_confirm.take() {
+                            match key.code {
+                                KeyCode::Char('y' | 'Y') | KeyCode::Enter => {
+                                    match cancel_item(repo, paths, &confirm.item_id, false) {
+                                        Ok(_) => app.set_toast(
+                                            polish::ToastKind::Ok,
+                                            format!("Cancelled {}", confirm.item_id),
+                                        ),
+                                        Err(e) => app.set_toast(
+                                            polish::ToastKind::Err,
+                                            format!("Cancel failed: {e}"),
+                                        ),
+                                    }
+                                    last_refresh = Instant::now() - Duration::from_secs(1);
+                                }
+                                _ => {
+                                    app.set_toast(polish::ToastKind::Info, "Cancel aborted");
                                 }
                             }
-                            OverlayMode::None if app.current_activity_log().is_some() => {
-                                OverlayMode::Activity
+                            if sync_inspector_fast(&mut app, &inspector_memo, paths) {
+                                inspector_dirty_since = Some(Instant::now());
                             }
-                            OverlayMode::None => OverlayMode::DiffPreview,
-                            OverlayMode::FailureJson
-                            | OverlayMode::Activity
-                            | OverlayMode::DiffPreview
-                            | OverlayMode::LiveLog
-                            | OverlayMode::LiveBep
-                            | OverlayMode::Timeline => OverlayMode::None,
-                            _ => OverlayMode::DiffPreview,
-                        };
-                    }
-                    KeyCode::Char('o') => {
-                        app.status_msg = pop_out_rex_pane(&app, paths, terminal);
-                    }
-                    KeyCode::Char('O') => {
-                        app.status_msg = open_external_trace_viewer(&app, paths, terminal);
-                    }
-                    KeyCode::Char('s') if app.overlay == OverlayMode::Timeline => {
-                        app.timeline_sort_by_dur = !app.timeline_sort_by_dur;
-                    }
-                    KeyCode::Tab => {
-                        match app.overlay {
-                            OverlayMode::LiveBep => app.overlay = OverlayMode::Timeline,
-                            OverlayMode::Timeline => app.overlay = OverlayMode::LiveLog,
-                            OverlayMode::LiveLog => app.overlay = OverlayMode::DiffPreview,
-                            OverlayMode::DiffPreview if app.selected_batch.is_some() => {
-                                app.overlay = if app.bep.is_some() { OverlayMode::LiveBep }
-                                    else { OverlayMode::Timeline };
+                        } else if app.overview.expanded {
+                            match key.code {
+                                KeyCode::Char('q') => {
+                                    quit = true;
+                                    break;
+                                }
+                                KeyCode::Esc | KeyCode::Enter | KeyCode::Char('i') => {
+                                    app.overview.expanded = false;
+                                }
+                                _ => {}
                             }
-                            OverlayMode::Activity if app.current_activity_log().is_some() => {
-                                app.overlay = OverlayMode::DiffPreview;
+                        } else if app.help || app.overview.help {
+                            match key.code {
+                                KeyCode::Char('q') => {
+                                    quit = true;
+                                    break;
+                                }
+                                KeyCode::Esc | KeyCode::Char('?') => {
+                                    app.help = false;
+                                    app.overview.help = false;
+                                }
+                                _ => {}
                             }
-                            OverlayMode::DiffPreview if app.current_activity_log().is_some() => {
-                                app.overlay = OverlayMode::Activity;
+                        } else if app.search_mode {
+                            match key.code {
+                                KeyCode::Esc => {
+                                    app.handle_esc();
+                                }
+                                KeyCode::Enter => {
+                                    app.search_mode = false;
+                                }
+                                KeyCode::Backspace => {
+                                    app.search_query.pop();
+                                    app.selected = 0;
+                                }
+                                KeyCode::Char(c) => {
+                                    app.search_query.push(c);
+                                    app.selected = 0;
+                                }
+                                _ => {}
                             }
-                            _ => {}
-                        }
-                    }
-                    KeyCode::Char('p') => {
-                        let next = !paths.is_paused();
-                        match set_queue_paused(repo, paths, next) {
-                            Err(e) => app.set_toast(polish::ToastKind::Err, format!("pause failed: {e}")),
-                            Ok(st) => {
-                                app.queue = st;
-                                app.set_toast(
-                                    if next { polish::ToastKind::Warn } else { polish::ToastKind::Ok },
-                                    if next { "Queue paused" } else { "Queue resumed" },
-                                );
+                            if app.view == UiView::Overview
+                                && key.code != KeyCode::Enter
+                                && key.code != KeyCode::Esc
+                            {
+                                Overview::rebuild(&mut app, true);
                             }
-                        }
-                    }
-                    KeyCode::Char('d') => {
-                        app.set_toast(polish::ToastKind::Info, "Draining one batch...");
-                        terminal.draw(|f| widgets::render(f, &app))?;
-                        match drain_once(repo, paths, &DrainOptions { once: true, ..Default::default() }) {
-                            Ok(rep) => {
-                                let kind = if rep.quarantined.is_empty() {
-                                    polish::ToastKind::Ok
-                                } else {
-                                    polish::ToastKind::Warn
-                                };
-                                app.set_toast(
-                                    kind,
-                                    format!(
-                                        "Batch #{}: landed={} quarantined={}",
-                                        rep.batch_number,
-                                        rep.landed.len(),
-                                        rep.quarantined.len()
-                                    ),
-                                );
+                            if sync_inspector_fast(&mut app, &inspector_memo, paths) {
+                                inspector_dirty_since = Some(Instant::now());
                             }
-                            Err(e) => app.set_toast(polish::ToastKind::Err, format!("Drain error: {e}")),
-                        }
-                        last_refresh = Instant::now() - Duration::from_secs(1);
-                    }
-                    KeyCode::Char('r') => {
-                        if let Some(it) = app.current_item() {
-                            match retry_item(repo, paths, &it.id, false) {
-                                Ok(_) => app.set_toast(polish::ToastKind::Ok, format!("Re-enqueued {}", it.id)),
-                                Err(e) => app.set_toast(polish::ToastKind::Err, format!("Retry failed: {e}")),
-                            }
-                            last_refresh = Instant::now() - Duration::from_secs(1);
-                        }
-                    }
-                    KeyCode::Char('x') => {
-                        if let Some(it) = app.current_item() {
-                            let stacked = app.stacked_dependent_count(&it.id);
-                            app.pending_confirm = Some(polish::PendingConfirm {
-                                item_id: it.id,
-                                stacked_dependents: stacked,
-                            });
-                        }
-                    }
-                    KeyCode::Char('P') => {
-                        if let Some(it) = app.current_item() {
-                            match bump_item_priority(repo, paths, &it.id) {
-                                Ok(p) => app.set_toast(polish::ToastKind::Ok, format!("Set {} priority -> {p}", it.id)),
-                                Err(e) => app.set_toast(polish::ToastKind::Err, format!("Priority update failed: {e}")),
-                            }
-                            last_refresh = Instant::now() - Duration::from_secs(1);
-                        }
-                    }
-                    KeyCode::Char('y') => match app.current_row() {
-                        Some(SelectableRow::Stack(node)) => {
-                            let folder = node.display_path();
-                            app.status_msg = if copy_to_clipboard(folder) {
-                                format!("Copied folder: {folder}")
-                            } else {
-                                format!("Folder: {folder}")
-                            };
-                        }
-                        Some(SelectableRow::Item(it)) => {
-                            let cmd = it.repro_cmd.unwrap_or_else(|| {
-                                format!("git checkout {}", &it.sha[..8.min(it.sha.len())])
-                            });
-                            app.status_msg = if copy_to_clipboard(&cmd) {
-                                format!("Copied: {cmd}")
-                            } else {
-                                format!("Repro: {cmd}")
-                            };
-                        }
-                        None => {}
-                    },
-                    KeyCode::Char('Y') => {
-                        let folder = match app.current_row() {
-                            Some(SelectableRow::Stack(node)) => Some(node.display_path().to_string()),
-                            Some(SelectableRow::Item(it)) => app.linked_folder(&it).map(str::to_string),
-                            None => None,
-                        };
-                        if let Some(path) = folder {
-                            app.status_msg = if copy_to_clipboard(&path) {
-                                format!("Copied folder: {path}")
-                            } else {
-                                format!("Folder: {path}")
-                            };
+                        } else if app.overlay != OverlayMode::None
+                            && app.overlay != OverlayMode::LiveBep
+                            && app.overlay_scroll.handle_key(key.code, key.modifiers)
+                        {
+                            // handled by overlay_scroll
+                        } else if app.scroll_bep(key.code) {
+                            // handled by bep_scroll
                         } else {
-                            app.status_msg = "No linked worktree folder for this item".into();
+                            app.clear_toast();
+                            if app.overview.read_only
+                                && matches!(key.code, KeyCode::Char('p' | 'd' | 'r' | 'x' | 'P'))
+                            {
+                                app.set_toast(
+                                    polish::ToastKind::Warn,
+                                    "Read only · queue changes disabled",
+                                );
+                            } else {
+                                let overview = app.view == UiView::Overview;
+                                let prev_overlay = app.overlay;
+                                match key.code {
+                                    KeyCode::Char('q') => {
+                                        quit = true;
+                                        break;
+                                    }
+                                    KeyCode::Char('i')
+                                        if overview && app.overlay == OverlayMode::None =>
+                                    {
+                                        app.overview.expanded = app.overview.current().is_some();
+                                    }
+                                    KeyCode::Char('?') => {
+                                        app.overlay = OverlayMode::None;
+                                        app.overlay_scroll.reset();
+                                        app.help = true;
+                                        app.overview.help = overview;
+                                    }
+                                    KeyCode::Left | KeyCode::Right | KeyCode::Char('h' | 'l')
+                                        if overview
+                                            && app.overview.tab == 0
+                                            && app.search_query.is_empty()
+                                            && app.overlay == OverlayMode::None =>
+                                    {
+                                        app.overview.move_stage(matches!(
+                                            key.code,
+                                            KeyCode::Right | KeyCode::Char('l')
+                                        ));
+                                    }
+                                    KeyCode::Char('1'..='5')
+                                    | KeyCode::Left
+                                    | KeyCode::Right
+                                    | KeyCode::Char('h' | 'l')
+                                        if overview && app.overlay == OverlayMode::None =>
+                                    {
+                                        app.overview.tab = match key.code {
+                                            KeyCode::Char(c @ '1'..='5') => {
+                                                c as usize - '1' as usize
+                                            }
+                                            KeyCode::Left | KeyCode::Char('h') => {
+                                                (app.overview.tab + 4) % 5
+                                            }
+                                            _ => (app.overview.tab + 1) % 5,
+                                        };
+                                        Overview::rebuild(&mut app, true);
+                                    }
+                                    KeyCode::Home if overview => app.overview.index = 0,
+                                    KeyCode::End if overview => app.overview.step(isize::MAX),
+                                    KeyCode::Up | KeyCode::Char('k') if overview => {
+                                        app.overview.step(-1)
+                                    }
+                                    KeyCode::Down | KeyCode::Char('j') if overview => {
+                                        app.overview.step(1)
+                                    }
+                                    KeyCode::Esc => {
+                                        app.handle_esc();
+                                    }
+                                    KeyCode::Char('/') => {
+                                        app.search_mode = true;
+                                        app.overlay = OverlayMode::None;
+                                    }
+                                    KeyCode::Char('v') => {
+                                        app.view = match app.view {
+                                            UiView::Swimlanes => UiView::Classic,
+                                            UiView::Classic => UiView::Overview,
+                                            UiView::Overview => UiView::Swimlanes,
+                                        };
+                                        app.overlay = OverlayMode::None;
+                                        if app.view == UiView::Overview {
+                                            Overview::rebuild(&mut app, false);
+                                        }
+                                    }
+                                    KeyCode::Char('D') => {
+                                        app.overlay = toggle(app.overlay, OverlayMode::Decisions);
+                                    }
+                                    KeyCode::Left | KeyCode::Char('h')
+                                        if app.view == UiView::Swimlanes =>
+                                    {
+                                        app.active_lane = app.active_lane.saturating_sub(1);
+                                    }
+                                    KeyCode::Right | KeyCode::Char('l')
+                                        if app.view == UiView::Swimlanes
+                                            && app.overlay == OverlayMode::None =>
+                                    {
+                                        app.active_lane = (app.active_lane + 1).min(3);
+                                    }
+                                    KeyCode::Up | KeyCode::Char('k') => {
+                                        if app.view == UiView::Swimlanes {
+                                            let lanes = swimlanes::build_lanes(&app);
+                                            let lens = [
+                                                lanes[0].len(),
+                                                lanes[1].len(),
+                                                lanes[2].len(),
+                                                lanes[3].len(),
+                                            ];
+                                            app.step_swimlane_selection(lens, -1);
+                                        } else {
+                                            app.selected = app.selected.saturating_sub(1);
+                                        }
+                                    }
+                                    KeyCode::Down | KeyCode::Char('j') => {
+                                        if app.view == UiView::Swimlanes {
+                                            let lanes = swimlanes::build_lanes(&app);
+                                            let lens = [
+                                                lanes[0].len(),
+                                                lanes[1].len(),
+                                                lanes[2].len(),
+                                                lanes[3].len(),
+                                            ];
+                                            app.step_swimlane_selection(lens, 1);
+                                        } else {
+                                            let len = app.selectable_rows().len();
+                                            if len > 0 {
+                                                app.selected = (app.selected + 1).min(len - 1);
+                                            }
+                                        }
+                                    }
+                                    KeyCode::Char('g') if overview => {
+                                        app.overlay = OverlayMode::None;
+                                        app.search_query.clear();
+                                        app.overview.tab = 0;
+                                        Overview::rebuild(&mut app, true);
+                                        if !app.overview.jump_to_batch() {
+                                            app.set_toast(
+                                                polish::ToastKind::Info,
+                                                "No verifying or landed submission",
+                                            );
+                                        }
+                                    }
+                                    KeyCode::Char('B' | 't' | 'L' | 'O')
+                                        if app.selected_batch.is_none() =>
+                                    {
+                                        app.set_toast(
+                                            polish::ToastKind::Info,
+                                            "No batch for this selection · g jumps to live or latest",
+                                        );
+                                    }
+                                    KeyCode::Char('B') => {
+                                        app.overlay = toggle(app.overlay, OverlayMode::LiveBep);
+                                    }
+                                    KeyCode::Char('t') => {
+                                        app.overlay = toggle(app.overlay, OverlayMode::Timeline);
+                                    }
+                                    KeyCode::Char('b') => {
+                                        app.overlay = toggle(app.overlay, OverlayMode::BisectTree);
+                                    }
+                                    KeyCode::Char('l' | 'L') => {
+                                        app.overlay = toggle(app.overlay, OverlayMode::LiveLog);
+                                    }
+                                    KeyCode::Char('f') => {
+                                        app.overlay = toggle(app.overlay, OverlayMode::FailureJson);
+                                        app.failure_cache = inspect::read_failure_card(
+                                            paths,
+                                            app.current_item().as_ref(),
+                                        );
+                                    }
+                                    KeyCode::Enter => {
+                                        app.open_selected_inspector();
+                                    }
+                                    KeyCode::Char('o') => {
+                                        let msg = pop_out_rex_pane(&app, paths, terminal);
+                                        app.set_toast(polish::ToastKind::Info, msg);
+                                    }
+                                    KeyCode::Char('O') => {
+                                        let msg = open_external_trace_viewer(&app, paths, terminal);
+                                        app.set_toast(polish::ToastKind::Info, msg);
+                                    }
+                                    KeyCode::Char('s') if app.overlay == OverlayMode::Timeline => {
+                                        app.timeline_sort_by_dur = !app.timeline_sort_by_dur;
+                                    }
+                                    KeyCode::Tab => match app.overlay {
+                                        OverlayMode::LiveBep => {
+                                            app.overlay = OverlayMode::Timeline
+                                        }
+                                        OverlayMode::Timeline => {
+                                            app.overlay = OverlayMode::LiveLog
+                                        }
+                                        OverlayMode::LiveLog => {
+                                            app.overlay = OverlayMode::DiffPreview
+                                        }
+                                        OverlayMode::DiffPreview
+                                            if app.selected_batch.is_some() =>
+                                        {
+                                            app.overlay = if app.bep.is_some() {
+                                                OverlayMode::LiveBep
+                                            } else {
+                                                OverlayMode::Timeline
+                                            };
+                                        }
+                                        OverlayMode::Activity
+                                            if app.current_activity_log().is_some() =>
+                                        {
+                                            app.overlay = OverlayMode::DiffPreview;
+                                        }
+                                        OverlayMode::DiffPreview
+                                            if app.current_activity_log().is_some() =>
+                                        {
+                                            app.overlay = OverlayMode::Activity;
+                                        }
+                                        _ => {}
+                                    },
+                                    KeyCode::Char('p') => {
+                                        let next = !paths.is_paused();
+                                        match set_queue_paused(repo, paths, next) {
+                                            Err(e) => app.set_toast(
+                                                polish::ToastKind::Err,
+                                                format!("pause failed: {e}"),
+                                            ),
+                                            Ok(st) => {
+                                                app.queue = st;
+                                                app.set_toast(
+                                                    if next {
+                                                        polish::ToastKind::Warn
+                                                    } else {
+                                                        polish::ToastKind::Ok
+                                                    },
+                                                    if next {
+                                                        "Queue paused"
+                                                    } else {
+                                                        "Queue resumed"
+                                                    },
+                                                );
+                                            }
+                                        }
+                                    }
+                                    KeyCode::Char('d') => {
+                                        app.set_toast(
+                                            polish::ToastKind::Info,
+                                            "Draining one batch...",
+                                        );
+                                        terminal.draw(|f| widgets::render(f, &app))?;
+                                        match drain_once(
+                                            repo,
+                                            paths,
+                                            &DrainOptions {
+                                                once: true,
+                                                ..Default::default()
+                                            },
+                                        ) {
+                                            Ok(rep) => {
+                                                let kind = if rep.quarantined.is_empty() {
+                                                    polish::ToastKind::Ok
+                                                } else {
+                                                    polish::ToastKind::Warn
+                                                };
+                                                app.set_toast(
+                                                    kind,
+                                                    format!(
+                                                        "Batch #{}: landed={} quarantined={}",
+                                                        rep.batch_number,
+                                                        rep.landed.len(),
+                                                        rep.quarantined.len()
+                                                    ),
+                                                );
+                                            }
+                                            Err(e) => app.set_toast(
+                                                polish::ToastKind::Err,
+                                                format!("Drain error: {e}"),
+                                            ),
+                                        }
+                                        last_refresh = Instant::now() - Duration::from_secs(1);
+                                    }
+                                    KeyCode::Char('r') => {
+                                        if let Some(it) = app.current_item() {
+                                            match retry_item(repo, paths, &it.id, false) {
+                                                Ok(_) => app.set_toast(
+                                                    polish::ToastKind::Ok,
+                                                    format!("Re-enqueued {}", it.id),
+                                                ),
+                                                Err(e) => app.set_toast(
+                                                    polish::ToastKind::Err,
+                                                    format!("Retry failed: {e}"),
+                                                ),
+                                            }
+                                            last_refresh =
+                                                Instant::now() - Duration::from_secs(1);
+                                        }
+                                    }
+                                    KeyCode::Char('x') => {
+                                        if let Some(it) = app.current_item() {
+                                            let stacked = app.stacked_dependent_count(&it.id);
+                                            app.pending_confirm = Some(polish::PendingConfirm {
+                                                item_id: it.id,
+                                                stacked_dependents: stacked,
+                                            });
+                                        }
+                                    }
+                                    KeyCode::Char('P') => {
+                                        if let Some(it) = app.current_item() {
+                                            match bump_item_priority(repo, paths, &it.id) {
+                                                Ok(p) => app.set_toast(
+                                                    polish::ToastKind::Ok,
+                                                    format!("Set {} priority -> {p}", it.id),
+                                                ),
+                                                Err(e) => app.set_toast(
+                                                    polish::ToastKind::Err,
+                                                    format!("Priority update failed: {e}"),
+                                                ),
+                                            }
+                                            last_refresh =
+                                                Instant::now() - Duration::from_secs(1);
+                                        }
+                                    }
+                                    KeyCode::Char('y') => match app.current_row() {
+                                        Some(SelectableRow::Stack(node)) => {
+                                            let folder = node.display_path();
+                                            let msg = if copy_to_clipboard(folder) {
+                                                format!("Copied folder: {folder}")
+                                            } else {
+                                                format!("Folder: {folder}")
+                                            };
+                                            app.set_toast(polish::ToastKind::Ok, msg);
+                                        }
+                                        Some(SelectableRow::Item(it)) => {
+                                            let cmd = it.repro_cmd.unwrap_or_else(|| {
+                                                format!(
+                                                    "git checkout {}",
+                                                    &it.sha[..8.min(it.sha.len())]
+                                                )
+                                            });
+                                            let msg = if copy_to_clipboard(&cmd) {
+                                                format!("Copied: {cmd}")
+                                            } else {
+                                                format!("Repro: {cmd}")
+                                            };
+                                            app.set_toast(polish::ToastKind::Ok, msg);
+                                        }
+                                        None => {}
+                                    },
+                                    KeyCode::Char('Y') => {
+                                        let folder = match app.current_row() {
+                                            Some(SelectableRow::Stack(node)) => {
+                                                Some(node.display_path().to_string())
+                                            }
+                                            Some(SelectableRow::Item(it)) => {
+                                                app.linked_folder(&it).map(str::to_string)
+                                            }
+                                            None => None,
+                                        };
+                                        if let Some(path) = folder {
+                                            let msg = if copy_to_clipboard(&path) {
+                                                format!("Copied folder: {path}")
+                                            } else {
+                                                format!("Folder: {path}")
+                                            };
+                                            app.set_toast(polish::ToastKind::Ok, msg);
+                                        } else {
+                                            app.set_toast(
+                                                polish::ToastKind::Warn,
+                                                "No linked worktree folder for this item",
+                                            );
+                                        }
+                                    }
+                                    _ => {}
+                                }
+                                if app.overlay != prev_overlay {
+                                    app.overlay_scroll.reset();
+                                }
+                                if sync_inspector_fast(&mut app, &inspector_memo, paths) {
+                                    inspector_dirty_since = Some(Instant::now());
+                                } else {
+                                    inspector_dirty_since = None;
+                                }
+                            }
                         }
                     }
-                    _ => {}
                 }
-                if app.overlay != prev_overlay {
-                    app.overlay_scroll.reset();
+                if !event::poll(Duration::ZERO)? {
+                    break;
                 }
-                sync_inspector_cache(&mut app, repo, paths);
+            }
+            if quit {
+                break;
             }
         }
     }

@@ -358,16 +358,40 @@ pub fn render_swimlanes_body(f: &mut Frame<'_>, area: Rect, app: &AppState) {
                 Style::default().fg(accent).add_modifier(Modifier::BOLD),
             ));
 
+        let inner = block.inner(cols[lane_idx]);
+        app.click_map.push(
+            cols[lane_idx],
+            crate::tui::polish::ClickTarget::Swimlane {
+                lane: lane_idx,
+                row: None,
+            },
+        );
         let list_items: Vec<ListItem<'_>> = if items.is_empty() {
             vec![ListItem::new(Line::from(Span::styled(
                 " (empty)",
                 Style::default().fg(GRAY),
             )))]
         } else {
+            let mut y = inner.y;
             items
                 .iter()
                 .enumerate()
-                .map(|(i, entry)| format_lane_item(entry, is_active_lane && i == sel, &app.flywheel.cards))
+                .map(|(i, entry)| {
+                    let item = format_lane_item(entry, is_active_lane && i == sel, &app.flywheel.cards);
+                    let h = item.height() as u16;
+                    if y < inner.bottom() && h > 0 && inner.width > 0 {
+                        let vis_h = h.min(inner.bottom().saturating_sub(y));
+                        app.click_map.push(
+                            Rect::new(inner.x, y, inner.width, vis_h),
+                            crate::tui::polish::ClickTarget::Swimlane {
+                                lane: lane_idx,
+                                row: Some(i),
+                            },
+                        );
+                    }
+                    y = y.saturating_add(h);
+                    item
+                })
                 .collect()
         };
 
@@ -1064,6 +1088,7 @@ pub fn activity_overlay_lines(app: &AppState) -> Vec<Line<'static>> {
 
 pub fn render_decisions_overlay(f: &mut Frame<'_>, app: &AppState) {
     let area = centered_rect(82, 70, f.area());
+    app.click_map.set_modal(area);
     f.render_widget(Clear, area);
     let block = Block::default()
         .borders(Borders::ALL)

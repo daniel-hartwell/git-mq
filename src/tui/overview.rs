@@ -74,6 +74,12 @@ impl Overview {
             .min(self.rows.len().saturating_sub(1));
     }
 
+    pub fn set_index(&mut self, idx: usize) {
+        if !self.rows.is_empty() {
+            self.index = idx.min(self.rows.len() - 1);
+        }
+    }
+
     pub fn rebuild(app: &mut AppState, reset: bool) {
         let [open, trees, running, landed] = build_lanes(app);
         let (mut queue, cards): (Vec<_>, _) = open
@@ -261,6 +267,7 @@ fn header(f: &mut Frame<'_>, area: Rect, app: &AppState) {
     bar(f, top, Line::from(title));
 
     let mut nav = vec![];
+    let mut tab_x = tabs.x;
     for (i, label) in TABS.iter().enumerate() {
         let count = if i == 0 || width < 76 || (ui.tab == 0 && i != 4) {
             String::new()
@@ -273,6 +280,15 @@ fn header(f: &mut Frame<'_>, area: Rect, app: &AppState) {
             label
         };
         let t = format!(" {} {label}{count} ", i + 1);
+        let tw = Span::raw(&t).width() as u16;
+        let max_w = tabs.right().saturating_sub(tab_x);
+        if max_w > 0 && tabs.height > 0 {
+            app.click_map.push(
+                Rect::new(tab_x, tabs.y, tw.min(max_w), 1),
+                super::polish::ClickTarget::OverviewTab(i),
+            );
+        }
+        tab_x = tab_x.saturating_add(tw);
         nav.push(if i == ui.tab {
             bold(t, SURFACE_0).bg(BLUE)
         } else {
@@ -446,6 +462,7 @@ fn list(f: &mut Frame<'_>, area: Rect, app: &AppState) {
     }
     let now = now_unix();
     let mut lines = vec![];
+    let mut line_targets: Vec<Option<usize>> = vec![];
     let mut active = 0;
     let mut previous = 0;
     for (index, (group, entry)) in ui.rows.iter().enumerate() {
@@ -462,6 +479,7 @@ fn list(f: &mut Frame<'_>, area: Rect, app: &AppState) {
                 ),
                 span(label, OFF_WHITE),
             ]));
+            line_targets.push(None);
         }
         let row = describe(app, entry, now);
         let selected = index == ui.index;
@@ -497,12 +515,21 @@ fn list(f: &mut Frame<'_>, area: Rect, app: &AppState) {
             line = line.bg(SELECTION_BG).add_modifier(Modifier::BOLD);
         }
         lines.push(line);
+        line_targets.push(Some(index));
     }
     let start = if active < h {
         0
     } else {
         (active - h / 2).min(lines.len().saturating_sub(h))
     };
+    for (vis_row, target) in line_targets.iter().skip(start).take(h).enumerate() {
+        if let Some(idx) = target {
+            app.click_map.push(
+                Rect::new(area.x, area.y + vis_row as u16, area.width, 1),
+                super::polish::ClickTarget::OverviewRow(*idx),
+            );
+        }
+    }
     f.render_widget(
         Paragraph::new(lines.into_iter().skip(start).take(h).collect::<Vec<_>>()),
         area,

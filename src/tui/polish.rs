@@ -2,7 +2,8 @@
 //! scrollable text overlays, view-aware key help, adaptive poll cadence,
 //! stable selection keys, and predictable Esc cascade.
 
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
+use std::collections::HashMap;
 use std::time::{Duration, Instant};
 
 use crossterm::event::{KeyCode, KeyModifiers, MouseEvent, MouseEventKind};
@@ -15,6 +16,40 @@ use super::theme::{BLUE, GREEN, RED, YELLOW};
 pub(super) const TOAST_TTL: Duration = Duration::from_secs(4);
 pub(super) const ACTIVE_POLL_INTERVAL: Duration = Duration::from_millis(120);
 pub(super) const IDLE_POLL_INTERVAL: Duration = Duration::from_millis(500);
+pub(super) const INSPECTOR_DEBOUNCE: Duration = Duration::from_millis(60);
+const MAX_MEMO_ENTRIES: usize = 256;
+
+/// Memoizes expensive `git show` lookups (commit title/body and diff summary) by
+/// ref/sha so arrow-key navigation never blocks the UI thread on repeated subprocesses.
+#[derive(Default)]
+pub(super) struct InspectorMemo {
+    commits: HashMap<String, (Option<String>, String)>,
+    diffs: HashMap<String, String>,
+}
+
+impl InspectorMemo {
+    pub fn get_commit(&self, rev: &str) -> Option<&(Option<String>, String)> {
+        self.commits.get(rev)
+    }
+
+    pub fn insert_commit(&mut self, rev: String, val: (Option<String>, String)) {
+        if self.commits.len() >= MAX_MEMO_ENTRIES {
+            self.commits.clear();
+        }
+        self.commits.insert(rev, val);
+    }
+
+    pub fn get_diff(&self, rev: &str) -> Option<&String> {
+        self.diffs.get(rev)
+    }
+
+    pub fn insert_diff(&mut self, rev: String, diff: String) {
+        if self.diffs.len() >= MAX_MEMO_ENTRIES {
+            self.diffs.clear();
+        }
+        self.diffs.insert(rev, diff);
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ToastKind {
@@ -176,6 +211,71 @@ impl OverlayScroll {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ClickTarget {
+    OverviewTab(usize),
+    OverviewRow(usize),
+    Swimlane { lane: usize, row: Option<usize> },
+    ClassicRow(usize),
+}
+
+pub(super) const DOUBLE_CLICK_WINDOW: Duration = Duration::from_millis(400);
+
+#[derive(Default)]
+pub(super) struct ClickMap {
+    regions: RefCell<Vec<(Rect, ClickTarget)>>,
+    modal: Cell<Rect>,
+    last_click: Cell<Option<(Instant, ClickTarget)>>,
+}
+
+impl ClickMap {
+    pub fn begin_frame(&self) {
+        self.regions.borrow_mut().clear();
+        self.modal.set(Rect::default());
+    }
+
+    pub fn push(&self, rect: Rect, target: ClickTarget) {
+        if !rect.is_empty() {
+            self.regions.borrow_mut().push((rect, target));
+        }
+    }
+
+    pub fn set_modal(&self, rect: Rect) {
+        self.modal.set(rect);
+    }
+
+    pub fn hit(&self, col: u16, row: u16) -> Option<ClickTarget> {
+        let pos = Position::new(col, row);
+        self.regions
+            .borrow()
+            .iter()
+            .rev()
+            .find(|(r, _)| r.contains(pos))
+            .map(|(_, t)| *t)
+    }
+
+    pub fn is_outside_modal(&self, col: u16, row: u16) -> bool {
+        let modal = self.modal.get();
+        !modal.is_empty() && !modal.contains(Position::new(col, row))
+    }
+
+    pub fn record_click(&self, target: ClickTarget, now: Instant) -> bool {
+        let is_double = self
+            .last_click
+            .get()
+            .is_some_and(|(prev_at, prev_target)| {
+                prev_target == target
+                    && now.saturating_duration_since(prev_at) <= DOUBLE_CLICK_WINDOW
+            });
+        if is_double {
+            self.last_click.set(None);
+        } else {
+            self.last_click.set(Some((now, target)));
+        }
+        is_double
+    }
+}
+
 pub(super) fn lane_entry_key(entry: &LaneEntry) -> String {
     match entry {
         LaneEntry::Item(i) => format!("item:{}", i.id),
@@ -319,6 +419,53 @@ mod tests {
             dirty: 0,
         };
         assert_eq!(lane_entry_key(&LaneEntry::Extra(extra)), "extra:/tmp/wt-slot-1");
+    }
+
+    #[test]
+    fn click_map_hits_regions_detects_double_click_and_modal_backdrop() {
+        let map = ClickMap::default();
+        map.push(Rect::new(0, 1, 12, 1), ClickTarget::OverviewTab(0));
+        map.push(Rect::new(12, 1, 10, 1), ClickTarget::OverviewTab(1));
+        map.push(Rect::new(2, 5, 40, 2), ClickTarget::OverviewRow(3));
+
+        assert_eq!(map.hit(5, 1), Some(ClickTarget::OverviewTab(0)));
+        assert_eq!(map.hit(15, 1), Some(ClickTarget::OverviewTab(1)));
+        assert_eq!(map.hit(10, 6), Some(ClickTarget::OverviewRow(3)));
+        assert_eq!(map.hit(50, 6), None);
+
+        let t0 = Instant::now();
+        assert!(!map.record_click(ClickTarget::OverviewRow(3), t0));
+        assert!(map.record_click(
+            ClickTarget::OverviewRow(3),
+            t0 + Duration::from_millis(200)
+        ));
+        // Clicking again after window or on different target is not a double click.
+        assert!(!map.record_click(
+            ClickTarget::OverviewRow(3),
+            t0 + Duration::from_secs(2)
+        ));
+
+        // Modal backdrop detection.
+        assert!(!map.is_outside_modal(0, 0));
+        map.set_modal(Rect::new(10, 5, 40, 12));
+        assert!(!map.is_outside_modal(15, 8));
+        assert!(map.is_outside_modal(2, 2));
+    }
+
+    #[test]
+    fn inspector_memo_caches_commits_and_diffs() {
+        let mut memo = InspectorMemo::default();
+        assert!(memo.get_commit("abc123").is_none());
+        assert!(memo.get_diff("abc123").is_none());
+
+        memo.insert_commit("abc123".into(), (Some("feat: fast".into()), "body".into()));
+        memo.insert_diff("abc123".into(), "+1 -0".into());
+
+        assert_eq!(
+            memo.get_commit("abc123"),
+            Some(&(Some("feat: fast".into()), "body".into()))
+        );
+        assert_eq!(memo.get_diff("abc123").map(String::as_str), Some("+1 -0"));
     }
 
     #[test]
