@@ -10,6 +10,7 @@ pub mod swimlanes;
 mod theme;
 pub mod timeline;
 pub mod widgets;
+mod worker;
 
 use anyhow::Result;
 use crossterm::event::{self, Event, KeyCode, KeyEventKind};
@@ -1247,44 +1248,30 @@ fn sync_inspector_fast(app: &mut AppState, memo: &polish::InspectorMemo, paths: 
     }
 }
 
-/// Runs only the missing `git show` subprocesses for the currently selected item
-/// and stores them in `memo` for future instant hits.
-fn sync_inspector_git(
-    app: &mut AppState,
-    memo: &mut polish::InspectorMemo,
-    repo: &GitRepo,
-    paths: &MqPaths,
-) {
-    let curr = app.current_row();
+/// Requests missing commit/diff data asynchronously from `worker` (never blocks UI thread).
+fn request_inspector_bg(app: &AppState, memo: &polish::InspectorMemo, worker: &worker::BgWorker) {
     let want_diff = needs_diff(app);
-    match curr {
-        Some(SelectableRow::Item(it)) => {
-            if memo.get_commit(&it.sha).is_none() {
-                let (title, body) = repo.commit_title_and_body(&it.sha);
-                memo.insert_commit(it.sha.clone(), (title, body));
-            }
-            if want_diff && memo.get_diff(&it.sha).is_none() {
-                let diff = repo
-                    .show_diff_summary(&it.sha)
-                    .unwrap_or_else(|e| format!("unable to load diff: {e}"));
-                memo.insert_diff(it.sha.clone(), diff);
-            }
+    match app.current_row() {
+        Some(SelectableRow::Item(it))
+            if memo.get_commit(&it.sha).is_none()
+                || (want_diff && memo.get_diff(&it.sha).is_none()) =>
+        {
+            worker.send(worker::BgRequest::Inspect {
+                rev: it.sha,
+                need_diff: want_diff,
+            });
         }
-        Some(SelectableRow::Stack(node)) => {
-            if memo.get_commit(&node.branch).is_none() {
-                let (title, body) = repo.commit_title_and_body(&node.branch);
-                memo.insert_commit(node.branch.clone(), (title, body));
-            }
-            if want_diff && memo.get_diff(&node.branch).is_none() {
-                let diff = repo
-                    .show_diff_summary(&node.branch)
-                    .unwrap_or_else(|e| format!("unable to load branch diff: {e}"));
-                memo.insert_diff(node.branch.clone(), diff);
-            }
+        Some(SelectableRow::Stack(node))
+            if memo.get_commit(&node.branch).is_none()
+                || (want_diff && memo.get_diff(&node.branch).is_none()) =>
+        {
+            worker.send(worker::BgRequest::Inspect {
+                rev: node.branch,
+                need_diff: want_diff,
+            });
         }
-        None => {}
+        _ => {}
     }
-    let _ = sync_inspector_fast(app, memo, paths);
 }
 
 fn execute_context_action(
@@ -1504,69 +1491,113 @@ fn run_loop(
     };
 
     app.overview.read_only = std::env::var_os("GIT_MQ_UI_READ_ONLY").is_some();
-    let mut last_refresh = Instant::now() - Duration::from_secs(1);
-    let mut last_extras = Instant::now() - Duration::from_secs(60);
+    if app.view == UiView::Overview {
+        Overview::rebuild(&mut app, true);
+        if !app
+            .queue
+            .items
+            .iter()
+            .any(|i| !i.state.is_terminal() || i.state.is_active_failure())
+        {
+            app.overview.jump_to_batch();
+        }
+    }
+    let worker = worker::BgWorker::spawn(
+        repo.clone(),
+        paths.clone(),
+        target_branch.clone(),
+        cfg.queue.batch_size,
+    );
+    let mut last_refresh = Instant::now();
     let mut batches = batch::BatchReader::default();
-    let mut initial = true;
     let mut last_activity = Instant::now() - Duration::from_secs(60);
     let mut inspector_memo = polish::InspectorMemo::default();
     let mut inspector_dirty_since: Option<Instant> = None;
     let mut motion_on = false;
+    let mut needs_draw = true;
+    let mut last_spinner_draw = Instant::now();
+    let mut sync_batches_now = true;
+    if sync_inspector_fast(&mut app, &inspector_memo, paths) {
+        inspector_dirty_since = Some(Instant::now());
+    }
 
     loop {
-        let refresh = last_refresh.elapsed() >= Duration::from_millis(500);
-        if refresh {
-            let prev_key = app.selection_key();
-            app.queue = load_state(paths, repo, &target_branch, "", cfg.queue.batch_size);
-            app.dag = wt::wt_dag(repo, paths).unwrap_or_default();
-            app.flywheel = load_flywheel_snapshot(repo.root());
-            if last_extras.elapsed() >= Duration::from_secs(3) {
-                app.extra_worktrees = load_extra_worktrees(repo, &app.dag);
-                app.lease_dirty = load_lease_dirty(&app.dag);
-                last_extras = Instant::now();
-            }
-            if app.view == UiView::Overview {
-                app.overview.blocked = if app.queue.items.iter().any(|i| i.state == ItemState::Queued) {
-                    crate::engine::claim::blocked_items(paths, &app.queue)
-                } else { vec![] };
-                Overview::rebuild(&mut app, false);
-                if initial && !app.queue.items.iter().any(|i| !i.state.is_terminal() || i.state.is_active_failure()) {
-                    app.overview.jump_to_batch();
+        let mut got_snapshot = false;
+        while let Some(upd) = worker.try_recv() {
+            match upd {
+                worker::BgUpdate::Snapshot(snap) => {
+                    let prev_key = app.selection_key();
+                    app.queue = snap.queue;
+                    app.dag = snap.dag;
+                    app.flywheel = snap.flywheel;
+                    if let Some(extras) = snap.extras {
+                        app.extra_worktrees = extras;
+                    }
+                    if let Some(dirty) = snap.lease_dirty {
+                        app.lease_dirty = dirty;
+                    }
+                    if app.view == UiView::Overview {
+                        app.overview.blocked = snap.blocked;
+                        Overview::rebuild(&mut app, false);
+                    } else {
+                        app.restore_selection(prev_key.as_deref());
+                    }
+                    if sync_inspector_fast(&mut app, &inspector_memo, paths) {
+                        inspector_dirty_since.get_or_insert_with(Instant::now);
+                    } else {
+                        inspector_dirty_since = None;
+                    }
+                    let want = match app.current_row() {
+                        Some(SelectableRow::Stack(n)) => {
+                            n.meta.activity_log.clone().map(|p| (n.name.clone(), p))
+                        }
+                        _ => None,
+                    };
+                    match want {
+                        Some((name, path)) => {
+                            let stale = app
+                                .activity
+                                .as_ref()
+                                .map(|(n, _)| n != &name)
+                                .unwrap_or(true);
+                            if stale || last_activity.elapsed() >= Duration::from_secs(2) {
+                                worker.send(worker::BgRequest::Activity {
+                                    name,
+                                    path: std::path::PathBuf::from(path),
+                                });
+                                last_activity = Instant::now();
+                            }
+                        }
+                        None => app.activity = None,
+                    }
+                    got_snapshot = true;
+                    sync_batches_now = true;
+                    needs_draw = true;
                 }
-                initial = false;
-            } else {
-                app.restore_selection(prev_key.as_deref());
-            }
-            if sync_inspector_fast(&mut app, &inspector_memo, paths) {
-                inspector_dirty_since.get_or_insert_with(Instant::now);
-            } else {
-                inspector_dirty_since = None;
-            }
-            let want = match app.current_row() {
-                Some(SelectableRow::Stack(n)) => {
-                    n.meta.activity_log.clone().map(|p| (n.name.clone(), p))
+                worker::BgUpdate::Inspector { rev, commit, diff } => {
+                    if let Some(c) = commit {
+                        inspector_memo.insert_commit(rev.clone(), c);
+                    }
+                    if let Some(d) = diff {
+                        inspector_memo.insert_diff(rev, d);
+                    }
+                    let _ = sync_inspector_fast(&mut app, &inspector_memo, paths);
+                    needs_draw = true;
                 }
-                _ => None,
-            };
-            match want {
-                Some((name, path)) => {
-                    let stale = app.activity.as_ref().map(|(n, _)| n != &name).unwrap_or(true);
-                    if stale || last_activity.elapsed() >= Duration::from_secs(2) {
-                        app.activity = activity::load(std::path::Path::new(&path)).map(|a| (name, a));
-                        last_activity = Instant::now();
+                worker::BgUpdate::Activity { name, activity } => {
+                    if matches!(app.current_row(), Some(SelectableRow::Stack(n)) if n.name == name) {
+                        app.activity = activity.map(|a| (name, a));
+                        needs_draw = true;
                     }
                 }
-                None => app.activity = None,
             }
-
-            last_refresh = Instant::now();
         }
 
         if let Some(dirty_at) = inspector_dirty_since {
             if app.overlay == OverlayMode::DiffPreview
                 || dirty_at.elapsed() >= polish::INSPECTOR_DEBOUNCE
             {
-                sync_inspector_git(&mut app, &mut inspector_memo, repo, paths);
+                request_inspector_bg(&app, &inspector_memo, &worker);
                 inspector_dirty_since = None;
             }
         }
@@ -1584,24 +1615,50 @@ fn run_loop(
             motion_on = want_motion;
         }
 
-        batches.sync(&mut app,paths,refresh);
-        terminal.draw(|f| widgets::render(f, &app))?;
+        if sync_batches_now || got_snapshot {
+            batches.sync(&mut app, paths, got_snapshot);
+            sync_batches_now = false;
+            needs_draw = true;
+        }
 
-        let mut poll_timeout = app
-            .poll_interval()
-            .min(Duration::from_millis(500).saturating_sub(last_refresh.elapsed()));
+        let has_spinner = app.poll_interval() == polish::ACTIVE_POLL_INTERVAL;
+        if has_spinner && last_spinner_draw.elapsed() >= polish::ACTIVE_POLL_INTERVAL {
+            needs_draw = true;
+        }
+
+        if needs_draw {
+            terminal.draw(|f| widgets::render(f, &app))?;
+            needs_draw = false;
+            if has_spinner {
+                last_spinner_draw = Instant::now();
+            }
+        }
+
+        let mut poll_timeout = if inspector_dirty_since.is_some() {
+            Duration::from_millis(16)
+        } else if has_spinner {
+            polish::ACTIVE_POLL_INTERVAL.saturating_sub(last_spinner_draw.elapsed())
+        } else {
+            Duration::from_millis(80)
+        };
         if let Some(dirty_at) = inspector_dirty_since {
             let rem = polish::INSPECTOR_DEBOUNCE.saturating_sub(dirty_at.elapsed());
-            poll_timeout = poll_timeout.min(rem);
+            poll_timeout = poll_timeout.min(rem.max(Duration::from_millis(4)));
         }
         if event::poll(poll_timeout)? {
             let mut quit = false;
             let mut processed = 0usize;
-            while processed < 32 {
+            let mut mutated = false;
+            let prev_last_refresh = last_refresh;
+            while processed < 64 {
                 let event = event::read()?;
                 processed += 1;
-                if let Event::Mouse(mouse) = event {
+                if let Event::Resize(_, _) = event {
+                    needs_draw = true;
+                } else if let Event::Mouse(mouse) = event {
                     if app.handle_mouse(mouse) {
+                        needs_draw = true;
+                        sync_batches_now = true;
                         if let Some(action) = app.pending_action.take() {
                             execute_context_action(
                                 &mut app,
@@ -1620,6 +1677,8 @@ fn run_loop(
                     }
                 } else if let Event::Key(key) = event {
                     if key.kind == KeyEventKind::Press {
+                        needs_draw = true;
+                        sync_batches_now = true;
                         if let Some(mut menu) = app.context_menu.take() {
                             match key.code {
                                 KeyCode::Esc => {}
@@ -2107,6 +2166,13 @@ fn run_loop(
                 if !event::poll(Duration::ZERO)? {
                     break;
                 }
+            }
+            if last_refresh != prev_last_refresh {
+                mutated = true;
+            }
+            if mutated {
+                worker.send(worker::BgRequest::RefreshNow);
+                last_refresh = Instant::now();
             }
             if quit {
                 break;
