@@ -310,7 +310,7 @@ pub fn load_extra_worktrees(repo: &GitRepo, dag: &DagReport) -> Vec<ExtraWorktre
         } else {
             ExtraKind::Unmanaged
         };
-        let dirty = GitRepo::run_git(&info.path, &["status", "--porcelain"])
+        let dirty = GitRepo::run_git(&info.path, &["--no-optional-locks", "status", "--porcelain"])
             .map(|o| o.lines().filter(|l| !l.trim().is_empty()).count())
             .unwrap_or(0);
         out.push(ExtraWorktree {
@@ -332,7 +332,7 @@ pub fn load_lease_dirty(dag: &DagReport) -> std::collections::HashMap<String, us
         .iter()
         .filter(|n| n.state != LeaseState::Reaped && !n.landed)
         .filter_map(|n| {
-            GitRepo::run_git(std::path::Path::new(&n.path), &["status", "--porcelain"])
+            GitRepo::run_git(std::path::Path::new(&n.path), &["--no-optional-locks", "status", "--porcelain"])
                 .ok()
                 .map(|o| (n.name.clone(), o.lines().filter(|l| !l.trim().is_empty()).count()))
         })
@@ -1725,6 +1725,14 @@ fn run_loop(
             needs_draw = true;
         }
 
+        // Auto-expire finished toasts cleanly without waiting for a keypress.
+        if let Some(ref t) = app.toast {
+            if t.is_expired(Instant::now()) {
+                app.clear_toast();
+                needs_draw = true;
+            }
+        }
+
         if needs_draw {
             terminal.draw(|f| widgets::render(f, &app))?;
             needs_draw = false;
@@ -1738,7 +1746,7 @@ fn run_loop(
         } else if has_spinner {
             polish::ACTIVE_POLL_INTERVAL.saturating_sub(last_spinner_draw.elapsed())
         } else {
-            Duration::from_millis(80)
+            Duration::from_millis(250)
         };
         if let Some(dirty_at) = inspector_dirty_since {
             let rem = polish::INSPECTOR_DEBOUNCE.saturating_sub(dirty_at.elapsed());
@@ -1755,23 +1763,30 @@ fn run_loop(
                 if let Event::Resize(_, _) = event {
                     needs_draw = true;
                 } else if let Event::Mouse(mouse) = event {
+                    let is_hover_only = matches!(
+                        mouse.kind,
+                        crossterm::event::MouseEventKind::Moved
+                            | crossterm::event::MouseEventKind::Drag(_)
+                    );
                     if app.handle_mouse(mouse) {
                         needs_draw = true;
-                        sync_batches_now = true;
-                        if let Some(action) = app.pending_action.take() {
-                            execute_context_action(
-                                &mut app,
-                                action,
-                                repo,
-                                paths,
-                                terminal,
-                                &mut last_refresh,
-                            )?;
-                        }
-                        if sync_inspector_fast(&mut app, &inspector_memo, paths) {
-                            inspector_dirty_since = Some(Instant::now());
-                        } else {
-                            inspector_dirty_since = None;
+                        if !is_hover_only {
+                            sync_batches_now = true;
+                            if let Some(action) = app.pending_action.take() {
+                                execute_context_action(
+                                    &mut app,
+                                    action,
+                                    repo,
+                                    paths,
+                                    terminal,
+                                    &mut last_refresh,
+                                )?;
+                            }
+                            if sync_inspector_fast(&mut app, &inspector_memo, paths) {
+                                inspector_dirty_since = Some(Instant::now());
+                            } else {
+                                inspector_dirty_since = None;
+                            }
                         }
                     }
                 } else if let Event::Key(key) = event {

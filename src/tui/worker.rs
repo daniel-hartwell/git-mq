@@ -21,8 +21,63 @@ use super::activity;
 use super::swimlanes::{load_flywheel_snapshot, FlywheelSnapshot};
 use super::{ExtraKind, ExtraWorktree};
 
-const REFRESH_INTERVAL: Duration = Duration::from_millis(500);
-const EXTRAS_INTERVAL: Duration = Duration::from_secs(3);
+const ACTIVE_REFRESH_INTERVAL: Duration = Duration::from_millis(500);
+const IDLE_REFRESH_INTERVAL: Duration = Duration::from_millis(1500);
+const ACTIVE_EXTRAS_INTERVAL: Duration = Duration::from_secs(5);
+const IDLE_EXTRAS_INTERVAL: Duration = Duration::from_secs(15);
+
+/// Lightweight stat-only fingerprint of git-mq metadata paths (~15µs, zero forks).
+/// When the queue is idle and this fingerprint hasn't changed, the worker skips
+/// `load_state`, `wt_dag`, and `flywheel` scans completely.
+pub(super) fn state_fingerprint(paths: &MqPaths, repo: &GitRepo) -> u64 {
+    use std::collections::hash_map::DefaultHasher;
+    use std::hash::{Hash, Hasher};
+    use std::time::UNIX_EPOCH;
+
+    let mut h = DefaultHasher::new();
+    let probe = [
+        paths.state_file.as_path(),
+        paths.events_file.as_path(),
+        paths.paused_file.as_path(),
+        paths.leases_dir.as_path(),
+        paths.failures_dir.as_path(),
+    ];
+    for p in probe {
+        if let Ok(meta) = std::fs::metadata(p) {
+            meta.len().hash(&mut h);
+            if let Ok(mt) = meta.modified() {
+                if let Ok(d) = mt.duration_since(UNIX_EPOCH) {
+                    d.as_nanos().hash(&mut h);
+                }
+            }
+        } else {
+            0u8.hash(&mut h);
+        }
+    }
+    for p in [
+        repo.common_dir().join("worktrees"),
+        repo.root().join("local/flywheel"),
+    ] {
+        if let Ok(meta) = std::fs::metadata(&p) {
+            if let Ok(mt) = meta.modified() {
+                if let Ok(d) = mt.duration_since(UNIX_EPOCH) {
+                    d.as_nanos().hash(&mut h);
+                }
+            }
+        } else {
+            0u8.hash(&mut h);
+        }
+    }
+    h.finish()
+}
+
+pub(super) fn adaptive_intervals(is_active: bool) -> (Duration, Duration) {
+    if is_active {
+        (ACTIVE_REFRESH_INTERVAL, ACTIVE_EXTRAS_INTERVAL)
+    } else {
+        (IDLE_REFRESH_INTERVAL, IDLE_EXTRAS_INTERVAL)
+    }
+}
 
 pub(super) enum BgRequest {
     RefreshNow,
@@ -110,11 +165,14 @@ fn worker_loop(
     req_rx: Receiver<BgRequest>,
     upd_tx: Sender<BgUpdate>,
 ) {
-    let mut last_refresh = Instant::now() - REFRESH_INTERVAL;
-    let mut last_extras = Instant::now() - EXTRAS_INTERVAL;
+    let mut is_active = true;
+    let mut last_refresh = Instant::now() - ACTIVE_REFRESH_INTERVAL;
+    let mut last_extras = Instant::now() - ACTIVE_EXTRAS_INTERVAL;
+    let mut last_fingerprint: Option<u64> = None;
 
     loop {
-        let wait = REFRESH_INTERVAL.saturating_sub(last_refresh.elapsed());
+        let (refresh_interval, extras_interval) = adaptive_intervals(is_active);
+        let wait = refresh_interval.saturating_sub(last_refresh.elapsed());
         let mut force_refresh = false;
         let mut pending_inspect: Option<(String, bool)> = None;
         let mut pending_activity: Option<(String, PathBuf)> = None;
@@ -172,24 +230,39 @@ fn worker_loop(
             }
         }
 
-        if force_refresh || last_refresh.elapsed() >= REFRESH_INTERVAL {
+        let extras_due = force_refresh || last_extras.elapsed() >= extras_interval;
+        if force_refresh || extras_due || last_refresh.elapsed() >= refresh_interval {
+            let fp = state_fingerprint(&paths, &repo);
+            let unchanged = last_fingerprint == Some(fp);
+            // When idle and nothing in metadata changed (and no dirty rescan is due),
+            // do zero git subprocesses and zero channel/UI redraws!
+            if !force_refresh && !extras_due && !is_active && unchanged {
+                last_refresh = Instant::now();
+                continue;
+            }
+
             let queue = load_state(&paths, &repo, &target_branch, "", batch_size);
             let dag = wt::wt_dag(&repo, &paths).unwrap_or_default();
             let flywheel = load_flywheel_snapshot(repo.root());
+            is_active = queue.active_batch.is_some()
+                || queue
+                    .items
+                    .iter()
+                    .any(|i| matches!(i.state, ItemState::Queued | ItemState::Testing));
             let blocked = if queue.items.iter().any(|i| i.state == ItemState::Queued) {
                 crate::engine::claim::blocked_items(&paths, &queue)
             } else {
                 Vec::new()
             };
-            let (extras, lease_dirty) =
-                if force_refresh || last_extras.elapsed() >= EXTRAS_INTERVAL {
-                    let e = load_extra_worktrees_parallel(&repo, &dag);
-                    let d = load_lease_dirty_parallel(&dag);
-                    last_extras = Instant::now();
-                    (Some(e), Some(d))
-                } else {
-                    (None, None)
-                };
+            let (extras, lease_dirty) = if extras_due {
+                let e = load_extra_worktrees_parallel(&repo, &dag);
+                let d = load_lease_dirty_parallel(&dag);
+                last_extras = Instant::now();
+                (Some(e), Some(d))
+            } else {
+                (None, None)
+            };
+            last_fingerprint = Some(fp);
             last_refresh = Instant::now();
             if upd_tx
                 .send(BgUpdate::Snapshot(Box::new(BgSnapshot {
@@ -230,7 +303,9 @@ fn canon(p: &std::path::Path) -> PathBuf {
 }
 
 fn count_dirty(path: &std::path::Path) -> usize {
-    GitRepo::run_git(path, &["status", "--porcelain"])
+    // `--no-optional-locks` ensures TUI status scans never contend with
+    // concurrent agents on `.git/index.lock`.
+    GitRepo::run_git(path, &["--no-optional-locks", "status", "--porcelain"])
         .map(|o| o.lines().filter(|l| !l.trim().is_empty()).count())
         .unwrap_or(0)
 }
@@ -387,5 +462,28 @@ mod tests {
         }
         assert!(got_snap, "expected background Snapshot update");
         assert!(got_inspect, "expected background Inspector update");
+    }
+
+    #[test]
+    fn state_fingerprint_changes_on_metadata_write_and_intervals_back_off_when_idle() {
+        let tmp = TempDir::new().unwrap();
+        let dir = tmp.path().join("repo");
+        fs::create_dir_all(&dir).unwrap();
+        run_git(&dir, &["init", "-b", "main"]);
+        let repo = GitRepo::discover(&dir).unwrap();
+        let paths = MqPaths::from_common_dir(repo.common_dir());
+        paths.ensure_dirs().unwrap();
+
+        let fp1 = state_fingerprint(&paths, &repo);
+        assert_eq!(fp1, state_fingerprint(&paths, &repo));
+
+        fs::write(&paths.state_file, "{}\n").unwrap();
+        let fp2 = state_fingerprint(&paths, &repo);
+        assert_ne!(fp1, fp2);
+
+        let (act_r, act_e) = adaptive_intervals(true);
+        let (idle_r, idle_e) = adaptive_intervals(false);
+        assert!(idle_r > act_r);
+        assert!(idle_e > act_e);
     }
 }

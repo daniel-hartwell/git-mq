@@ -1014,7 +1014,10 @@ impl GitRepo {
 
     /// Return a compact commit diff preview for `sha` (used by TUI `[Enter]`).
     pub fn show_diff_summary(&self, sha: &str) -> Result<String> {
-        GitRepo::run_git(&self.root, &["show", "--stat", "--patch", "-n", "1", sha])
+        GitRepo::run_git(
+            &self.root,
+            &["--no-optional-locks", "show", "--stat", "--patch", "-n", "1", sha],
+        )
     }
 
     /// Return changed file paths between `base_sha` and `head_sha` (or within `head_sha` alone).
@@ -1035,7 +1038,10 @@ impl GitRepo {
     }
 
     pub fn commit_title_and_body(&self, rev: &str) -> (Option<String>, String) {
-        let Ok(raw) = GitRepo::run_git(&self.root, &["log", "-1", "--format=%s%x00%b", rev]) else {
+        let Ok(raw) = GitRepo::run_git(
+            &self.root,
+            &["--no-optional-locks", "log", "-1", "--format=%s%x00%b", rev],
+        ) else {
             return (None, String::new());
         };
         let (title, body) = raw.split_once('\0').unwrap_or((raw.as_str(), ""));
