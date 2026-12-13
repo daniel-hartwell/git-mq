@@ -582,7 +582,7 @@ impl AppState {
                         danger: false,
                     });
                     items.push(ContextMenuItem {
-                        label: "Waterfall Timeline",
+                        label: "Open in otel-explorer",
                         shortcut: "t",
                         action: ContextAction::Timeline,
                         danger: false,
@@ -616,17 +616,26 @@ impl AppState {
                         danger: false,
                     });
                 }
-                items.push(ContextMenuItem {
-                    label: "Open in Rex",
-                    shortcut: "o",
-                    action: ContextAction::OpenRex,
-                    danger: false,
-                });
-                if self.selected_batch.is_some() {
+                if self.live_verify.log_path.is_some() || self.selected_batch.is_some() {
                     items.push(ContextMenuItem {
-                        label: "Open Trace Viewer",
-                        shortcut: "O",
-                        action: ContextAction::OpenTrace,
+                        label: "Open Verification in Rex",
+                        shortcut: "o",
+                        action: ContextAction::OpenRex,
+                        danger: false,
+                    });
+                }
+                if self.linked_folder(&it).is_some() {
+                    items.push(ContextMenuItem {
+                        label: "Open Worktree in Rex",
+                        shortcut: "",
+                        action: ContextAction::OpenWorktreeShell,
+                        danger: false,
+                    });
+                } else {
+                    items.push(ContextMenuItem {
+                        label: "View Commit in Rex",
+                        shortcut: "",
+                        action: ContextAction::OpenCommitInRex,
                         danger: false,
                     });
                 }
@@ -675,12 +684,41 @@ impl AppState {
                     action: ContextAction::CopyCommand,
                     danger: false,
                 });
-                items.push(ContextMenuItem {
-                    label: "Focus Rex Pane",
-                    shortcut: "o",
-                    action: ContextAction::OpenRex,
-                    danger: false,
-                });
+                if self.live_verify.log_path.is_some() || self.selected_batch.is_some() {
+                    items.push(ContextMenuItem {
+                        label: "Open Verification in Rex",
+                        shortcut: "o",
+                        action: ContextAction::OpenRex,
+                        danger: false,
+                    });
+                    items.push(ContextMenuItem {
+                        label: "Open in otel-explorer",
+                        shortcut: "t",
+                        action: ContextAction::Timeline,
+                        danger: false,
+                    });
+                }
+                if node.owner.as_deref().is_some_and(|o| !o.is_empty()) {
+                    items.push(ContextMenuItem {
+                        label: "Focus Owner Pane",
+                        shortcut: "",
+                        action: ContextAction::OpenRex,
+                        danger: false,
+                    });
+                    items.push(ContextMenuItem {
+                        label: "Open Worktree in Rex",
+                        shortcut: "",
+                        action: ContextAction::OpenWorktreeShell,
+                        danger: false,
+                    });
+                } else {
+                    items.push(ContextMenuItem {
+                        label: "Open Worktree in Rex",
+                        shortcut: "",
+                        action: ContextAction::OpenWorktreeShell,
+                        danger: false,
+                    });
+                }
                 if !ro {
                     items.push(ContextMenuItem {
                         label: "Drain One Batch",
@@ -786,6 +824,20 @@ impl AppState {
         true
     }
 
+    pub fn handle_mouse_move(&mut self, col: u16, row: u16) -> bool {
+        use polish::ClickTarget;
+        let Some(ref mut menu) = self.context_menu else {
+            return false;
+        };
+        if let Some(ClickTarget::MenuItem(idx)) = self.click_map.hit(col, row) {
+            if idx < menu.items.len() && menu.selected != idx {
+                menu.selected = idx;
+                return true;
+            }
+        }
+        false
+    }
+
     pub fn handle_mouse(&mut self, mouse: crossterm::event::MouseEvent) -> bool {
         use crossterm::event::{MouseButton, MouseEventKind};
         match mouse.kind {
@@ -799,6 +851,7 @@ impl AppState {
             MouseEventKind::Down(MouseButton::Right) => {
                 self.handle_right_click(mouse.column, mouse.row)
             }
+            MouseEventKind::Moved => self.handle_mouse_move(mouse.column, mouse.row),
             _ => false,
         }
     }
@@ -1090,10 +1143,12 @@ fn collect_stack_tree(
     }
 }
 
-// Request button and wheel reports with SGR coordinates. Avoid mouse motion
-// reporting, which would redraw the dashboard on every pointer movement.
+// Request button and wheel reports with SGR coordinates. Motion reporting
+// (`?1003h`) is enabled ONLY while a right-click context menu is open.
 const MOUSE_ON: Print<&str> = Print("\x1b[?1000h\x1b[?1006h");
-const MOUSE_OFF: Print<&str> = Print("\x1b[?1006l\x1b[?1000l");
+const MOUSE_OFF: Print<&str> = Print("\x1b[?1003l\x1b[?1006l\x1b[?1000l");
+const MOUSE_MOTION_ON: Print<&str> = Print("\x1b[?1003h");
+const MOUSE_MOTION_OFF: Print<&str> = Print("\x1b[?1003l");
 
 pub fn run_tui(repo: &GitRepo, paths: &MqPaths) -> Result<()> {
     enable_raw_mode()?;
@@ -1245,7 +1300,7 @@ fn execute_context_action(
     match action {
         ContextAction::Inspect => app.open_selected_inspector(),
         ContextAction::LiveBep => app.overlay = OverlayMode::LiveBep,
-        ContextAction::Timeline => app.overlay = OverlayMode::Timeline,
+        ContextAction::Timeline => open_timeline_or_otel(app, paths, terminal),
         ContextAction::LiveLog => app.overlay = OverlayMode::LiveLog,
         ContextAction::FailureCard => {
             app.overlay = OverlayMode::FailureJson;
@@ -1293,6 +1348,26 @@ fn execute_context_action(
         }
         ContextAction::OpenRex => {
             let msg = pop_out_rex_pane(app, paths, terminal);
+            app.set_toast(polish::ToastKind::Info, msg);
+        }
+        ContextAction::OpenWorktreeShell => {
+            let dir = match app.current_row() {
+                Some(SelectableRow::Stack(node)) => Some(node.display_path().to_string()),
+                Some(SelectableRow::Item(it)) => app.linked_folder(&it).map(str::to_string),
+                None => None,
+            };
+            let msg = match dir {
+                Some(d) => open_worktree_in_rex(&d),
+                None => "No worktree folder for this selection".into(),
+            };
+            app.set_toast(polish::ToastKind::Info, msg);
+        }
+        ContextAction::OpenCommitInRex => {
+            let msg = match app.current_row() {
+                Some(SelectableRow::Item(it)) => open_commit_in_rex(repo, &it.sha),
+                Some(SelectableRow::Stack(node)) => open_commit_in_rex(repo, &node.branch),
+                None => "No commit selected".into(),
+            };
             app.set_toast(polish::ToastKind::Info, msg);
         }
         ContextAction::OpenTrace => {
@@ -1436,6 +1511,7 @@ fn run_loop(
     let mut last_activity = Instant::now() - Duration::from_secs(60);
     let mut inspector_memo = polish::InspectorMemo::default();
     let mut inspector_dirty_since: Option<Instant> = None;
+    let mut motion_on = false;
 
     loop {
         let refresh = last_refresh.elapsed() >= Duration::from_millis(500);
@@ -1493,6 +1569,19 @@ fn run_loop(
                 sync_inspector_git(&mut app, &mut inspector_memo, repo, paths);
                 inspector_dirty_since = None;
             }
+        }
+
+        let want_motion = app.context_menu.is_some();
+        if want_motion != motion_on {
+            let _ = execute!(
+                terminal.backend_mut(),
+                if want_motion {
+                    MOUSE_MOTION_ON
+                } else {
+                    MOUSE_MOTION_OFF
+                }
+            );
+            motion_on = want_motion;
         }
 
         batches.sync(&mut app,paths,refresh);
@@ -1789,7 +1878,7 @@ fn run_loop(
                                         app.overlay = toggle(app.overlay, OverlayMode::LiveBep);
                                     }
                                     KeyCode::Char('t') => {
-                                        app.overlay = toggle(app.overlay, OverlayMode::Timeline);
+                                        open_timeline_or_otel(&mut app, paths, terminal);
                                     }
                                     KeyCode::Char('b') => {
                                         app.overlay = toggle(app.overlay, OverlayMode::BisectTree);
@@ -2063,17 +2152,128 @@ pub fn find_rex_block_by_label(session_json: &str, target_label: &str) -> Option
 ///   never falls back to raw `tail -F *.jsonl`.
 /// - On a VERIFYING/QUARANTINED/LANDED item: opens `otel-explorer` / `$MQ_TRACE_VIEWER` if
 ///   available with a trace, else tails the non-Bazel batch log in a Rex split.
+fn open_worktree_in_rex(wt_dir: &str) -> String {
+    let Ok(block) = std::env::var("REX_BLOCK") else {
+        return "Open in Rex requires Rex ($REX_BLOCK unset)".into();
+    };
+    match std::process::Command::new("rex")
+        .args(["split", "-b", &block, "--split=below", "--cwd", wt_dir])
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+    {
+        Ok(_) => format!("Opened Rex shell in {wt_dir}"),
+        Err(e) => format!("rex split failed: {e}"),
+    }
+}
+
+fn open_commit_in_rex(repo: &GitRepo, rev: &str) -> String {
+    let Ok(block) = std::env::var("REX_BLOCK") else {
+        return "Open in Rex requires Rex ($REX_BLOCK unset)".into();
+    };
+    let short = &rev[..8.min(rev.len())];
+    let root = repo.root().to_string_lossy().into_owned();
+    match std::process::Command::new("rex")
+        .args([
+            "split",
+            "-b",
+            &block,
+            "--split=below",
+            "--cwd",
+            &root,
+            "--",
+            "sh",
+            "-lc",
+            "git show --color=always --stat -p \"$1\" | less -R",
+            "_",
+            rev,
+        ])
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+    {
+        Ok(_) => format!("Opened commit {short} in Rex"),
+        Err(e) => format!("rex split failed: {e}"),
+    }
+}
+
+/// Open `otel-explorer` (or `$MQ_TRACE_VIEWER`) directly when available for the
+/// selected batch; fall back to the built-in ASCII Timeline overlay otherwise.
+fn open_timeline_or_otel(
+    app: &mut AppState,
+    paths: &MqPaths,
+    terminal: &mut Terminal<CrosstermBackend<io::Stdout>>,
+) {
+    if timeline::resolve_trace_viewer().is_some() && app.batch_number() > 0 {
+        let msg = open_external_trace_viewer(app, paths, terminal);
+        if !msg.starts_with("No profile/BEP") && !msg.starts_with("No batch trace") {
+            app.set_toast(polish::ToastKind::Info, msg);
+            return;
+        }
+    }
+    app.overlay = toggle(app.overlay, OverlayMode::Timeline);
+}
+
 fn pop_out_rex_pane(
     app: &AppState,
     paths: &MqPaths,
     terminal: &mut Terminal<CrosstermBackend<io::Stdout>>,
 ) -> String {
-    if let Some(SelectableRow::Stack(node)) = app.current_row().filter(|_| !matches!(
-        app.overlay, OverlayMode::LiveLog | OverlayMode::LiveBep | OverlayMode::Timeline
-    )) {
-        let Ok(block) = std::env::var("REX_BLOCK") else {
-            return "o jump requires Rex ($REX_BLOCK unset)".into();
+    let _ = (paths, terminal);
+    let Ok(block) = std::env::var("REX_BLOCK") else {
+        return "o pop-out requires Rex ($REX_BLOCK unset)".into();
+    };
+    // If this selection has a verification gate log, show the verification directly in Rex!
+    if let Some(log_path) = app.live_verify.log_path.as_ref() {
+        let target_log = log_path.to_string_lossy().into_owned();
+        let is_live = app.selected_active().is_some();
+        let args: Vec<&str> = if is_live {
+            vec![
+                "split",
+                "-b",
+                &block,
+                "--split=below",
+                "--",
+                "tail",
+                "-n",
+                "200",
+                "-F",
+                &target_log,
+            ]
+        } else {
+            vec![
+                "split",
+                "-b",
+                &block,
+                "--split=below",
+                "--",
+                "less",
+                "-R",
+                "+G",
+                &target_log,
+            ]
         };
+        return match std::process::Command::new("rex")
+            .args(&args)
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+        {
+            Ok(_) if is_live => format!("Tailing live verification in Rex ({target_log})"),
+            Ok(_) => format!("Opened verification log in Rex ({target_log})"),
+            Err(e) => format!("rex split failed: {e}"),
+        };
+    }
+
+    if let Some(SelectableRow::Stack(node)) = app.current_row().filter(|_| {
+        !matches!(
+            app.overlay,
+            OverlayMode::LiveLog | OverlayMode::LiveBep | OverlayMode::Timeline
+        )
+    }) {
         if let Some(owner) = node.owner.as_deref().filter(|o| !o.is_empty()) {
             if let Ok(out) = std::process::Command::new("rex")
                 .args(["session", "inspect", &block, "--json"])
@@ -2094,44 +2294,10 @@ fn pop_out_rex_pane(
                 }
             }
         }
-        // Fallback: open a clean shell in the worktree directory (never raw `tail -F *.jsonl`).
-        let wt_dir = node.display_path().to_string();
-        return match std::process::Command::new("rex")
-            .args(["split", "-b", &block, "--split=below", "--cwd", &wt_dir])
-            .stdin(std::process::Stdio::null())
-            .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null())
-            .spawn()
-        {
-            Ok(_) => format!("Opened Rex shell in {wt_dir}"),
-            Err(e) => format!("rex split failed: {e}"),
-        };
+        return open_worktree_in_rex(node.display_path());
     }
 
-    // On a queue item / batch: prefer external trace viewer (`otel-explorer` / `$MQ_TRACE_VIEWER`).
-    if app.overlay != OverlayMode::LiveLog && timeline::resolve_trace_viewer().is_some()
-        && app.batch_number() > 0 {
-        let result = open_external_trace_viewer(app, paths, terminal);
-        if !result.starts_with("No profile/BEP") { return result; }
-    }
-
-    let Ok(block) = std::env::var("REX_BLOCK") else {
-        return "o pop-out requires Rex ($REX_BLOCK unset)".into();
-    };
-    let Some(log_path) = app.live_verify.log_path.as_ref() else {
-        return "No gate log for this selection".into();
-    };
-    let target_log = log_path.to_string_lossy().into_owned();
-    match std::process::Command::new("rex")
-        .args(["split", "-b", &block, "--split=below", "--", "tail", "-F", &target_log])
-        .stdin(std::process::Stdio::null())
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
-        .spawn()
-    {
-        Ok(_) => format!("Popped out Rex pane tailing {target_log}"),
-        Err(e) => format!("rex split failed: {e}"),
-    }
+    "No verification log for this selection".into()
 }
 
 /// Launch an external trace viewer (`$MQ_TRACE_VIEWER` or `otel-explorer`) on the batch's

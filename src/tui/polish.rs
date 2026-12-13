@@ -221,6 +221,8 @@ pub enum ContextAction {
     CopyCommand,
     CopyFolder,
     OpenRex,
+    OpenWorktreeShell,
+    OpenCommitInRex,
     OpenTrace,
     Retry,
     BumpPriority,

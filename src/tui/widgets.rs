@@ -62,14 +62,21 @@ fn render_context_menu(f: &mut Frame<'_>, app: &AppState, menu: &super::polish::
             );
         }
         let prefix = if selected { "▸ " } else { "  " };
-        let fg = if item.danger { RED } else { WHITE };
+        let fg = if item.danger {
+            RED
+        } else if selected {
+            CYAN
+        } else {
+            WHITE
+        };
+        let shortcut_fg = if selected { WHITE } else { GRAY };
         let used = prefix.len() + item.label.len() + item.shortcut.len() + 1;
         let pad = " ".repeat(inner_w.saturating_sub(used).max(1));
         let mut line = Line::from(vec![
-            Span::styled(prefix, Style::default().fg(BLUE).add_modifier(Modifier::BOLD)),
+            Span::styled(prefix, Style::default().fg(CYAN).add_modifier(Modifier::BOLD)),
             Span::styled(item.label, Style::default().fg(fg)),
             Span::raw(pad),
-            Span::styled(item.shortcut, Style::default().fg(GRAY)),
+            Span::styled(item.shortcut, Style::default().fg(shortcut_fg)),
             Span::raw(" "),
         ]);
         if selected {
@@ -2337,5 +2344,67 @@ mod tests {
         assert!(app.handle_left_click(0, 0, Instant::now()));
         assert!(app.context_menu.is_none());
         assert!(app.pending_action.is_none());
+    }
+
+    #[test]
+    fn polish_context_menu_hover_updates_selection_and_uses_truthful_rex_labels() {
+        use crossterm::event::{KeyModifiers, MouseEvent, MouseEventKind};
+
+        let mut app = sample_app();
+        app.view = UiView::Classic;
+        let mut term = Terminal::new(TestBackend::new(120, 28)).unwrap();
+        term.draw(|f| render(f, &app)).unwrap();
+
+        // Quarantined item "bad-2" has no linked worktree and no gate log -> "View Commit in Rex".
+        let classic = screen_text(&term);
+        let q_row = classic
+            .iter()
+            .position(|l| {
+                let left: String = l.chars().take(60).collect();
+                left.contains("feat/bad") || left.contains("broken token")
+            })
+            .expect("quarantined row") as u16;
+        assert!(app.handle_right_click(8, q_row));
+        term.draw(|f| render(f, &app)).unwrap();
+        let screen = screen_text(&term);
+        let joined = screen.join("\n");
+        assert!(joined.contains("View Commit in Rex"), "{joined}");
+        assert!(!joined.contains("Open in Rex"), "{joined}");
+
+        // Hovering over "Cancel…" updates menu.selected to that row.
+        let cancel_row = screen
+            .iter()
+            .position(|l| l.contains("Cancel…"))
+            .expect("Cancel row") as u16;
+        let cancel_col = screen[cancel_row as usize]
+            .find("Cancel…")
+            .expect("Cancel col") as u16
+            + 1;
+        let hover = MouseEvent {
+            kind: MouseEventKind::Moved,
+            column: cancel_col,
+            row: cancel_row,
+            modifiers: KeyModifiers::NONE,
+        };
+        assert!(app.handle_mouse(hover));
+        let sel = app.context_menu.as_ref().unwrap().selected;
+        assert_eq!(
+            app.context_menu.as_ref().unwrap().items[sel].label,
+            "Cancel…"
+        );
+        // Hovering over the same row again is a no-op (returns false to avoid extra redraws).
+        assert!(!app.handle_mouse(hover));
+
+        // On queued item "api-1" (which has linked worktree "api"), menu offers "Open Worktree in Rex".
+        app.context_menu = None;
+        app.selected = 0;
+        let menu = app.build_context_menu(10, 5);
+        assert!(menu.items.iter().any(|i| i.label == "Open Worktree in Rex"));
+
+        // When a batch is selected, menu offers "Open Verification in Rex" and "Open in otel-explorer".
+        app.selected_batch = Some(42);
+        let batched = app.build_context_menu(10, 5);
+        assert!(batched.items.iter().any(|i| i.label == "Open Verification in Rex"));
+        assert!(batched.items.iter().any(|i| i.label == "Open in otel-explorer"));
     }
 }
