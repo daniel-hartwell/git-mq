@@ -29,6 +29,55 @@ pub fn render(f: &mut Frame<'_>, app: &AppState) {
     } else if app.overlay != OverlayMode::None {
         render_overlay(f, app);
     }
+    if let Some(ref menu) = app.context_menu {
+        render_context_menu(f, app, menu);
+    }
+}
+
+fn render_context_menu(f: &mut Frame<'_>, app: &AppState, menu: &super::polish::ContextMenu) {
+    let area = menu.popup_rect(f.area());
+    if area.width < 4 || area.height < 3 {
+        return;
+    }
+    app.click_map.set_modal(area);
+    f.render_widget(Clear, area);
+    let block = Block::default()
+        .borders(Borders::ALL)
+        .border_style(Style::default().fg(BLUE))
+        .style(Style::default().bg(SURFACE_0).fg(WHITE))
+        .title(Span::styled(
+            menu.title.clone(),
+            Style::default().fg(CYAN).add_modifier(Modifier::BOLD),
+        ));
+    let inner = block.inner(area);
+    let inner_w = inner.width as usize;
+    let mut lines = Vec::with_capacity(menu.items.len());
+    for (idx, item) in menu.items.iter().enumerate() {
+        let selected = idx == menu.selected;
+        let y = inner.y.saturating_add(idx as u16);
+        if y < inner.bottom() && inner.width > 0 {
+            app.click_map.push(
+                Rect::new(inner.x, y, inner.width, 1),
+                super::polish::ClickTarget::MenuItem(idx),
+            );
+        }
+        let prefix = if selected { "▸ " } else { "  " };
+        let fg = if item.danger { RED } else { WHITE };
+        let used = prefix.len() + item.label.len() + item.shortcut.len() + 1;
+        let pad = " ".repeat(inner_w.saturating_sub(used).max(1));
+        let mut line = Line::from(vec![
+            Span::styled(prefix, Style::default().fg(BLUE).add_modifier(Modifier::BOLD)),
+            Span::styled(item.label, Style::default().fg(fg)),
+            Span::raw(pad),
+            Span::styled(item.shortcut, Style::default().fg(GRAY)),
+            Span::raw(" "),
+        ]);
+        if selected {
+            line = line.style(Style::default().bg(SELECTION_BG).add_modifier(Modifier::BOLD));
+        }
+        lines.push(line);
+    }
+    f.render_widget(Paragraph::new(lines).block(block), area);
 }
 
 fn render_legacy(f: &mut Frame<'_>, app: &AppState) {
@@ -1344,6 +1393,8 @@ mod tests {
             status_msg: "Ready".into(),
             toast: None,
             pending_confirm: None,
+            context_menu: None,
+            pending_action: None,
             inspected_key: Some("item:api-1".into()),
             title_cache: Some("feat(api): add rate limiting".into()),
             body_cache: "Adds per-IP token bucket.".into(),
@@ -2233,5 +2284,58 @@ mod tests {
             .expect("quarantined row") as u16;
         assert!(app.handle_left_click(5, q_row, t0 + Duration::from_secs(4)));
         assert_eq!(app.selected, 1);
+    }
+
+    #[test]
+    fn polish_right_click_opens_context_menu_and_clicking_item_queues_action() {
+        use std::time::Instant;
+        use crate::tui::polish::ContextAction;
+
+        let mut app = sample_app();
+        app.view = UiView::Classic;
+        app.selected = 0;
+        let mut term = Terminal::new(TestBackend::new(120, 28)).unwrap();
+        term.draw(|f| render(f, &app)).unwrap();
+
+        // Right-click on the quarantined row ("feat/auth"): selects it AND opens context menu.
+        let classic = screen_text(&term);
+        let q_row = classic
+            .iter()
+            .position(|l| {
+                let left: String = l.chars().take(60).collect();
+                left.contains("feat/auth") || left.contains("broken token")
+            })
+            .expect("quarantined row") as u16;
+        assert!(app.handle_right_click(8, q_row));
+        assert_eq!(app.selected, 1);
+        assert!(app.context_menu.is_some());
+
+        // Render the floating context menu and verify context-sensitive actions appear.
+        term.draw(|f| render(f, &app)).unwrap();
+        let screen = screen_text(&term);
+        let joined = screen.join("\n");
+        assert!(joined.contains("Retry Submission"), "{joined}");
+        assert!(joined.contains("Cancel…"), "{joined}");
+
+        // Left-click "Retry Submission" inside the menu -> queues ContextAction::Retry and closes menu.
+        let retry_row = screen
+            .iter()
+            .position(|l| l.contains("Retry Submission"))
+            .expect("Retry Submission row") as u16;
+        let retry_col = screen[retry_row as usize]
+            .find("Retry Submission")
+            .expect("Retry col") as u16
+            + 2;
+        assert!(app.handle_left_click(retry_col, retry_row, Instant::now()));
+        assert!(app.context_menu.is_none());
+        assert_eq!(app.pending_action, Some(ContextAction::Retry));
+
+        // Right-click again and click outside to dismiss without queuing an action.
+        app.pending_action = None;
+        assert!(app.handle_right_click(20, q_row));
+        term.draw(|f| render(f, &app)).unwrap();
+        assert!(app.handle_left_click(0, 0, Instant::now()));
+        assert!(app.context_menu.is_none());
+        assert!(app.pending_action.is_none());
     }
 }

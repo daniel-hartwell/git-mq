@@ -368,6 +368,8 @@ pub struct AppState {
     pub status_msg: String,
     pub toast: Option<polish::Toast>,
     pub pending_confirm: Option<polish::PendingConfirm>,
+    pub context_menu: Option<polish::ContextMenu>,
+    pub pending_action: Option<polish::ContextAction>,
     pub inspected_key: Option<String>,
     pub title_cache: Option<String>,
     pub body_cache: String,
@@ -481,6 +483,9 @@ impl AppState {
         if self.pending_confirm.take().is_some() {
             return true;
         }
+        if self.context_menu.take().is_some() {
+            return true;
+        }
         if self.search_mode {
             self.search_mode = false;
             self.search_query.clear();
@@ -554,6 +559,233 @@ impl AppState {
         self.overlay_scroll.reset();
     }
 
+    pub fn build_context_menu(&self, anchor_x: u16, anchor_y: u16) -> polish::ContextMenu {
+        use polish::{ContextAction, ContextMenu, ContextMenuItem};
+
+        let mut items = Vec::new();
+        let ro = self.overview.read_only;
+        let title = match self.current_row() {
+            Some(SelectableRow::Item(it)) => {
+                items.push(ContextMenuItem {
+                    label: "Inspect",
+                    shortcut: "Enter",
+                    action: ContextAction::Inspect,
+                    danger: false,
+                });
+                if self.selected_batch.is_some()
+                    || matches!(it.state, ItemState::Testing | ItemState::Landed)
+                {
+                    items.push(ContextMenuItem {
+                        label: "Live BEP",
+                        shortcut: "B",
+                        action: ContextAction::LiveBep,
+                        danger: false,
+                    });
+                    items.push(ContextMenuItem {
+                        label: "Waterfall Timeline",
+                        shortcut: "t",
+                        action: ContextAction::Timeline,
+                        danger: false,
+                    });
+                    items.push(ContextMenuItem {
+                        label: "Gate Log",
+                        shortcut: "L",
+                        action: ContextAction::LiveLog,
+                        danger: false,
+                    });
+                }
+                if it.state.is_active_failure() {
+                    items.push(ContextMenuItem {
+                        label: "Failure Card",
+                        shortcut: "f",
+                        action: ContextAction::FailureCard,
+                        danger: false,
+                    });
+                }
+                items.push(ContextMenuItem {
+                    label: "Copy Repro Command",
+                    shortcut: "y",
+                    action: ContextAction::CopyCommand,
+                    danger: false,
+                });
+                if self.linked_folder(&it).is_some() {
+                    items.push(ContextMenuItem {
+                        label: "Copy Worktree Folder",
+                        shortcut: "Y",
+                        action: ContextAction::CopyFolder,
+                        danger: false,
+                    });
+                }
+                items.push(ContextMenuItem {
+                    label: "Open in Rex",
+                    shortcut: "o",
+                    action: ContextAction::OpenRex,
+                    danger: false,
+                });
+                if self.selected_batch.is_some() {
+                    items.push(ContextMenuItem {
+                        label: "Open Trace Viewer",
+                        shortcut: "O",
+                        action: ContextAction::OpenTrace,
+                        danger: false,
+                    });
+                }
+                if !ro {
+                    if it.state.is_active_failure() {
+                        items.push(ContextMenuItem {
+                            label: "Retry Submission",
+                            shortcut: "r",
+                            action: ContextAction::Retry,
+                            danger: false,
+                        });
+                    }
+                    if it.state == ItemState::Queued {
+                        items.push(ContextMenuItem {
+                            label: "Bump Priority",
+                            shortcut: "P",
+                            action: ContextAction::BumpPriority,
+                            danger: false,
+                        });
+                    }
+                    if !it.state.is_terminal() || it.state.is_active_failure() {
+                        items.push(ContextMenuItem {
+                            label: "Cancel…",
+                            shortcut: "x",
+                            action: ContextAction::Cancel,
+                            danger: true,
+                        });
+                    }
+                }
+                format!(" {} ", it.id)
+            }
+            Some(SelectableRow::Stack(node)) => {
+                items.push(ContextMenuItem {
+                    label: if node.meta.activity_log.is_some() {
+                        "Live Activity / Diff"
+                    } else {
+                        "Inspect Diff"
+                    },
+                    shortcut: "Enter",
+                    action: ContextAction::Inspect,
+                    danger: false,
+                });
+                items.push(ContextMenuItem {
+                    label: "Copy Folder",
+                    shortcut: "y",
+                    action: ContextAction::CopyCommand,
+                    danger: false,
+                });
+                items.push(ContextMenuItem {
+                    label: "Focus Rex Pane",
+                    shortcut: "o",
+                    action: ContextAction::OpenRex,
+                    danger: false,
+                });
+                if !ro {
+                    items.push(ContextMenuItem {
+                        label: "Drain One Batch",
+                        shortcut: "d",
+                        action: ContextAction::DrainOnce,
+                        danger: false,
+                    });
+                }
+                format!(" {} ", node.name)
+            }
+            None => {
+                if !ro {
+                    items.push(ContextMenuItem {
+                        label: "Drain One Batch",
+                        shortcut: "d",
+                        action: ContextAction::DrainOnce,
+                        danger: false,
+                    });
+                    items.push(ContextMenuItem {
+                        label: if self.queue.paused {
+                            "Resume Queue"
+                        } else {
+                            "Pause Queue"
+                        },
+                        shortcut: "p",
+                        action: ContextAction::TogglePause,
+                        danger: false,
+                    });
+                }
+                items.push(ContextMenuItem {
+                    label: "Switch View",
+                    shortcut: "v",
+                    action: ContextAction::SwitchView,
+                    danger: false,
+                });
+                items.push(ContextMenuItem {
+                    label: "Keyboard Help",
+                    shortcut: "?",
+                    action: ContextAction::Help,
+                    danger: false,
+                });
+                " Actions ".into()
+            }
+        };
+
+        ContextMenu {
+            anchor_x,
+            anchor_y,
+            title,
+            items,
+            selected: 0,
+        }
+    }
+
+    pub fn handle_right_click(&mut self, col: u16, row: u16) -> bool {
+        use polish::ClickTarget;
+
+        // Close any open modal/overlay before opening the context menu.
+        if self.help || self.overview.help || self.overlay != OverlayMode::None {
+            self.help = false;
+            self.overview.help = false;
+            self.overlay = OverlayMode::None;
+            self.overlay_scroll.reset();
+        }
+        self.overview.expanded = false;
+        self.pending_confirm = None;
+        self.clear_toast();
+
+        // Select the clicked row first so the menu reflects the item under the cursor.
+        if let Some(target) = self.click_map.hit(col, row) {
+            match target {
+                ClickTarget::OverviewTab(tab) => {
+                    if self.view == UiView::Overview && tab < 5 {
+                        self.overview.tab = tab;
+                        Overview::rebuild(self, true);
+                    }
+                }
+                ClickTarget::OverviewRow(idx) => {
+                    if self.view == UiView::Overview {
+                        self.overview.set_index(idx);
+                    }
+                }
+                ClickTarget::Swimlane { lane, row } => {
+                    if self.view == UiView::Swimlanes && lane < 4 {
+                        self.active_lane = lane;
+                        if let Some(r) = row {
+                            self.lane_selected[lane] = r;
+                        }
+                    }
+                }
+                ClickTarget::ClassicRow(idx) => {
+                    if self.view == UiView::Classic {
+                        let len = self.selectable_rows().len();
+                        if len > 0 {
+                            self.selected = idx.min(len - 1);
+                        }
+                    }
+                }
+                ClickTarget::MenuItem(_) => {}
+            }
+        }
+        self.context_menu = Some(self.build_context_menu(col, row));
+        true
+    }
+
     pub fn handle_mouse(&mut self, mouse: crossterm::event::MouseEvent) -> bool {
         use crossterm::event::{MouseButton, MouseEventKind};
         match mouse.kind {
@@ -564,12 +796,29 @@ impl AppState {
             MouseEventKind::Down(MouseButton::Left) => {
                 self.handle_left_click(mouse.column, mouse.row, Instant::now())
             }
+            MouseEventKind::Down(MouseButton::Right) => {
+                self.handle_right_click(mouse.column, mouse.row)
+            }
             _ => false,
         }
     }
 
     pub fn handle_left_click(&mut self, col: u16, row: u16, now: Instant) -> bool {
         use polish::ClickTarget;
+
+        // If a context menu is open, clicking a menu item triggers it; clicking outside closes it.
+        if self.context_menu.is_some() {
+            if let Some(ClickTarget::MenuItem(idx)) = self.click_map.hit(col, row) {
+                if let Some(menu) = self.context_menu.take() {
+                    if let Some(item) = menu.items.get(idx) {
+                        self.pending_action = Some(item.action);
+                    }
+                }
+                return true;
+            }
+            self.context_menu = None;
+            return true;
+        }
 
         // Clicking outside an open modal / overlay dismisses it cleanly.
         if self.help || self.overview.help || self.overlay != OverlayMode::None {
@@ -628,6 +877,7 @@ impl AppState {
                     }
                 }
             }
+            ClickTarget::MenuItem(_) => {}
         }
         true
     }
@@ -982,6 +1232,158 @@ fn sync_inspector_git(
     let _ = sync_inspector_fast(app, memo, paths);
 }
 
+fn execute_context_action(
+    app: &mut AppState,
+    action: polish::ContextAction,
+    repo: &GitRepo,
+    paths: &MqPaths,
+    terminal: &mut Terminal<CrosstermBackend<io::Stdout>>,
+    last_refresh: &mut Instant,
+) -> Result<()> {
+    use polish::ContextAction;
+    let overview = app.view == UiView::Overview;
+    match action {
+        ContextAction::Inspect => app.open_selected_inspector(),
+        ContextAction::LiveBep => app.overlay = OverlayMode::LiveBep,
+        ContextAction::Timeline => app.overlay = OverlayMode::Timeline,
+        ContextAction::LiveLog => app.overlay = OverlayMode::LiveLog,
+        ContextAction::FailureCard => {
+            app.overlay = OverlayMode::FailureJson;
+            app.failure_cache = inspect::read_failure_card(paths, app.current_item().as_ref());
+        }
+        ContextAction::CopyCommand => match app.current_row() {
+            Some(SelectableRow::Stack(node)) => {
+                let folder = node.display_path();
+                let msg = if copy_to_clipboard(folder) {
+                    format!("Copied folder: {folder}")
+                } else {
+                    format!("Folder: {folder}")
+                };
+                app.set_toast(polish::ToastKind::Ok, msg);
+            }
+            Some(SelectableRow::Item(it)) => {
+                let cmd = it.repro_cmd.unwrap_or_else(|| {
+                    format!("git checkout {}", &it.sha[..8.min(it.sha.len())])
+                });
+                let msg = if copy_to_clipboard(&cmd) {
+                    format!("Copied: {cmd}")
+                } else {
+                    format!("Repro: {cmd}")
+                };
+                app.set_toast(polish::ToastKind::Ok, msg);
+            }
+            None => {}
+        },
+        ContextAction::CopyFolder => {
+            let folder = match app.current_row() {
+                Some(SelectableRow::Stack(node)) => Some(node.display_path().to_string()),
+                Some(SelectableRow::Item(it)) => app.linked_folder(&it).map(str::to_string),
+                None => None,
+            };
+            if let Some(path) = folder {
+                let msg = if copy_to_clipboard(&path) {
+                    format!("Copied folder: {path}")
+                } else {
+                    format!("Folder: {path}")
+                };
+                app.set_toast(polish::ToastKind::Ok, msg);
+            } else {
+                app.set_toast(polish::ToastKind::Warn, "No linked worktree folder");
+            }
+        }
+        ContextAction::OpenRex => {
+            let msg = pop_out_rex_pane(app, paths, terminal);
+            app.set_toast(polish::ToastKind::Info, msg);
+        }
+        ContextAction::OpenTrace => {
+            let msg = open_external_trace_viewer(app, paths, terminal);
+            app.set_toast(polish::ToastKind::Info, msg);
+        }
+        ContextAction::Retry => {
+            if let Some(it) = app.current_item() {
+                match retry_item(repo, paths, &it.id, false) {
+                    Ok(_) => app.set_toast(polish::ToastKind::Ok, format!("Re-enqueued {}", it.id)),
+                    Err(e) => app.set_toast(polish::ToastKind::Err, format!("Retry failed: {e}")),
+                }
+                *last_refresh = Instant::now() - Duration::from_secs(1);
+            }
+        }
+        ContextAction::BumpPriority => {
+            if let Some(it) = app.current_item() {
+                match bump_item_priority(repo, paths, &it.id) {
+                    Ok(p) => app.set_toast(polish::ToastKind::Ok, format!("Set {} priority -> {p}", it.id)),
+                    Err(e) => app.set_toast(polish::ToastKind::Err, format!("Priority update failed: {e}")),
+                }
+                *last_refresh = Instant::now() - Duration::from_secs(1);
+            }
+        }
+        ContextAction::Cancel => {
+            if let Some(it) = app.current_item() {
+                let stacked = app.stacked_dependent_count(&it.id);
+                app.pending_confirm = Some(polish::PendingConfirm {
+                    item_id: it.id,
+                    stacked_dependents: stacked,
+                });
+            }
+        }
+        ContextAction::DrainOnce => {
+            app.set_toast(polish::ToastKind::Info, "Draining one batch...");
+            terminal.draw(|f| widgets::render(f, app))?;
+            match drain_once(repo, paths, &DrainOptions { once: true, ..Default::default() }) {
+                Ok(rep) => {
+                    let kind = if rep.quarantined.is_empty() {
+                        polish::ToastKind::Ok
+                    } else {
+                        polish::ToastKind::Warn
+                    };
+                    app.set_toast(
+                        kind,
+                        format!(
+                            "Batch #{}: landed={} quarantined={}",
+                            rep.batch_number,
+                            rep.landed.len(),
+                            rep.quarantined.len()
+                        ),
+                    );
+                }
+                Err(e) => app.set_toast(polish::ToastKind::Err, format!("Drain error: {e}")),
+            }
+            *last_refresh = Instant::now() - Duration::from_secs(1);
+        }
+        ContextAction::TogglePause => {
+            let next = !paths.is_paused();
+            match set_queue_paused(repo, paths, next) {
+                Err(e) => app.set_toast(polish::ToastKind::Err, format!("pause failed: {e}")),
+                Ok(st) => {
+                    app.queue = st;
+                    app.set_toast(
+                        if next { polish::ToastKind::Warn } else { polish::ToastKind::Ok },
+                        if next { "Queue paused" } else { "Queue resumed" },
+                    );
+                }
+            }
+        }
+        ContextAction::SwitchView => {
+            app.view = match app.view {
+                UiView::Swimlanes => UiView::Classic,
+                UiView::Classic => UiView::Overview,
+                UiView::Overview => UiView::Swimlanes,
+            };
+            app.overlay = OverlayMode::None;
+            if app.view == UiView::Overview {
+                Overview::rebuild(app, false);
+            }
+        }
+        ContextAction::Help => {
+            app.overlay = OverlayMode::None;
+            app.overlay_scroll.reset();
+            app.help = true;
+            app.overview.help = overview;
+        }
+    }
+    Ok(())
+}
+
 fn run_loop(
     terminal: &mut Terminal<CrosstermBackend<io::Stdout>>,
     repo: &GitRepo,
@@ -1015,6 +1417,8 @@ fn run_loop(
         status_msg: String::new(),
         toast: None,
         pending_confirm: None,
+        context_menu: None,
+        pending_action: None,
         inspected_key: None,
         title_cache: None,
         body_cache: String::new(),
@@ -1109,6 +1513,16 @@ fn run_loop(
                 processed += 1;
                 if let Event::Mouse(mouse) = event {
                     if app.handle_mouse(mouse) {
+                        if let Some(action) = app.pending_action.take() {
+                            execute_context_action(
+                                &mut app,
+                                action,
+                                repo,
+                                paths,
+                                terminal,
+                                &mut last_refresh,
+                            )?;
+                        }
                         if sync_inspector_fast(&mut app, &inspector_memo, paths) {
                             inspector_dirty_since = Some(Instant::now());
                         } else {
@@ -1117,7 +1531,35 @@ fn run_loop(
                     }
                 } else if let Event::Key(key) = event {
                     if key.kind == KeyEventKind::Press {
-                        if let Some(confirm) = app.pending_confirm.take() {
+                        if let Some(mut menu) = app.context_menu.take() {
+                            match key.code {
+                                KeyCode::Esc => {}
+                                KeyCode::Up | KeyCode::Char('k') => {
+                                    menu.step(-1);
+                                    app.context_menu = Some(menu);
+                                }
+                                KeyCode::Down | KeyCode::Char('j') => {
+                                    menu.step(1);
+                                    app.context_menu = Some(menu);
+                                }
+                                KeyCode::Enter => {
+                                    if let Some(action) = menu.selected_action() {
+                                        execute_context_action(
+                                            &mut app,
+                                            action,
+                                            repo,
+                                            paths,
+                                            terminal,
+                                            &mut last_refresh,
+                                        )?;
+                                    }
+                                }
+                                _ => {}
+                            }
+                            if sync_inspector_fast(&mut app, &inspector_memo, paths) {
+                                inspector_dirty_since = Some(Instant::now());
+                            }
+                        } else if let Some(confirm) = app.pending_confirm.take() {
                             match key.code {
                                 KeyCode::Char('y' | 'Y') | KeyCode::Enter => {
                                     match cancel_item(repo, paths, &confirm.item_id, false) {

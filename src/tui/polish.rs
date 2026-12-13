@@ -212,11 +212,83 @@ impl OverlayScroll {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ContextAction {
+    Inspect,
+    LiveBep,
+    Timeline,
+    LiveLog,
+    FailureCard,
+    CopyCommand,
+    CopyFolder,
+    OpenRex,
+    OpenTrace,
+    Retry,
+    BumpPriority,
+    Cancel,
+    DrainOnce,
+    TogglePause,
+    SwitchView,
+    Help,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ContextMenuItem {
+    pub label: &'static str,
+    pub shortcut: &'static str,
+    pub action: ContextAction,
+    pub danger: bool,
+}
+
+#[derive(Debug, Clone)]
+pub struct ContextMenu {
+    pub anchor_x: u16,
+    pub anchor_y: u16,
+    pub title: String,
+    pub items: Vec<ContextMenuItem>,
+    pub selected: usize,
+}
+
+impl ContextMenu {
+    pub fn step(&mut self, delta: isize) {
+        if !self.items.is_empty() {
+            self.selected = self
+                .selected
+                .saturating_add_signed(delta)
+                .min(self.items.len() - 1);
+        }
+    }
+
+    pub fn selected_action(&self) -> Option<ContextAction> {
+        self.items.get(self.selected).map(|item| item.action)
+    }
+
+    /// Computes a popup `Rect` anchored near `(anchor_x, anchor_y)`, clamped
+    /// inside `bounds` so it never clips off the right or bottom edge.
+    pub fn popup_rect(&self, bounds: Rect) -> Rect {
+        let max_row = self
+            .items
+            .iter()
+            .map(|i| i.label.len() + i.shortcut.len() + 6)
+            .max()
+            .unwrap_or(20);
+        let desired_w = max_row.max(self.title.len() + 4).clamp(22, 42) as u16;
+        let w = desired_w.min(bounds.width);
+        let h = (self.items.len() as u16).saturating_add(2).min(bounds.height);
+        let max_x = bounds.right().saturating_sub(w);
+        let max_y = bounds.bottom().saturating_sub(h);
+        let x = self.anchor_x.max(bounds.x).min(max_x);
+        let y = self.anchor_y.max(bounds.y).min(max_y);
+        Rect::new(x, y, w, h)
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ClickTarget {
     OverviewTab(usize),
     OverviewRow(usize),
     Swimlane { lane: usize, row: Option<usize> },
     ClassicRow(usize),
+    MenuItem(usize),
 }
 
 pub(super) const DOUBLE_CLICK_WINDOW: Duration = Duration::from_millis(400);
@@ -419,6 +491,49 @@ mod tests {
             dirty: 0,
         };
         assert_eq!(lane_entry_key(&LaneEntry::Extra(extra)), "extra:/tmp/wt-slot-1");
+    }
+
+    #[test]
+    fn context_menu_clamps_to_bounds_and_steps_selection() {
+        let mut menu = ContextMenu {
+            anchor_x: 75,
+            anchor_y: 22,
+            title: " api-1 ".into(),
+            items: vec![
+                ContextMenuItem {
+                    label: "Inspect",
+                    shortcut: "Enter",
+                    action: ContextAction::Inspect,
+                    danger: false,
+                },
+                ContextMenuItem {
+                    label: "Retry",
+                    shortcut: "r",
+                    action: ContextAction::Retry,
+                    danger: false,
+                },
+                ContextMenuItem {
+                    label: "Cancel…",
+                    shortcut: "x",
+                    action: ContextAction::Cancel,
+                    danger: true,
+                },
+            ],
+            selected: 0,
+        };
+        let bounds = Rect::new(0, 0, 80, 24);
+        let r = menu.popup_rect(bounds);
+        assert!(r.width >= 22 && r.height == 5, "{r:?}");
+        assert!(r.right() <= bounds.right(), "{r:?}");
+        assert!(r.bottom() <= bounds.bottom(), "{r:?}");
+
+        assert_eq!(menu.selected_action(), Some(ContextAction::Inspect));
+        menu.step(1);
+        assert_eq!(menu.selected_action(), Some(ContextAction::Retry));
+        menu.step(10);
+        assert_eq!(menu.selected_action(), Some(ContextAction::Cancel));
+        menu.step(-1);
+        assert_eq!(menu.selected_action(), Some(ContextAction::Retry));
     }
 
     #[test]
