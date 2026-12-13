@@ -925,6 +925,11 @@ fn render_overlay(f: &mut Frame<'_>, app: &AppState) {
     app.click_map.set_modal(area);
     f.render_widget(Clear, area);
 
+    if app.overlay == OverlayMode::StackDag {
+        super::stack_dag::render(f, area, app);
+        return;
+    }
+
     if app.overlay == OverlayMode::Activity {
         let block = Block::default()
             .borders(Borders::ALL)
@@ -1005,7 +1010,8 @@ fn render_overlay(f: &mut Frame<'_>, app: &AppState) {
         | OverlayMode::Decisions
         | OverlayMode::Activity
         | OverlayMode::LiveBep
-        | OverlayMode::Timeline => return,
+        | OverlayMode::Timeline
+        | OverlayMode::StackDag => return,
     };
 
     let lines: Vec<Line<'_>> = match app.overlay {
@@ -1393,6 +1399,7 @@ mod tests {
             active_lane: 1,
             lane_selected: [0; 4],
             selected: 0,
+            stack_dag_selected: 0,
             overlay: OverlayMode::None,
             help: false,
             search_mode: false,
@@ -2406,5 +2413,38 @@ mod tests {
         let batched = app.build_context_menu(10, 5);
         assert!(batched.items.iter().any(|i| i.label == "Open Verification in Rex"));
         assert!(batched.items.iter().any(|i| i.label == "Open in otel-explorer"));
+    }
+
+    #[test]
+    fn polish_stack_dag_overlay_renders_tree_navigates_and_jumps() {
+        let mut app = sample_app();
+        app.view = UiView::Classic;
+        app.selected = 0;
+
+        // Open Stack & Dependency DAG overlay ('S'): shows tree connectors for stacked worktrees.
+        app.open_stack_dag();
+        assert_eq!(app.overlay, OverlayMode::StackDag);
+
+        let mut term = Terminal::new(TestBackend::new(110, 24)).unwrap();
+        term.draw(|f| render(f, &app)).unwrap();
+        let text = screen_text(&term).join("\n");
+        assert!(text.contains("Stack & Dependency DAG"), "{text}");
+        assert!(text.contains("auth"), "{text}");
+        assert!(text.contains("└─") || text.contains("├─"), "{text}");
+
+        // Navigate down to "auth" and jump to it.
+        app.stack_dag_selected = 0;
+        let rows = crate::tui::stack_dag::build_rows(&app);
+        let auth_pos = rows
+            .iter()
+            .position(|r| r.lease_name.as_deref() == Some("auth"))
+            .expect("auth in stack dag");
+        app.stack_dag_selected = auth_pos;
+        assert!(app.jump_to_stack_dag_selection());
+        assert_eq!(app.overlay, OverlayMode::None);
+        assert!(matches!(
+            app.current_row(),
+            Some(SelectableRow::Stack(n)) if n.name == "auth"
+        ));
     }
 }

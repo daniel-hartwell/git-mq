@@ -230,6 +230,7 @@ pub enum ContextAction {
     DrainOnce,
     TogglePause,
     SwitchView,
+    StackDag,
     Help,
 }
 
@@ -291,6 +292,7 @@ pub enum ClickTarget {
     Swimlane { lane: usize, row: Option<usize> },
     ClassicRow(usize),
     MenuItem(usize),
+    StackDagRow(usize),
 }
 
 pub(super) const DOUBLE_CLICK_WINDOW: Duration = Duration::from_millis(400);
@@ -390,7 +392,7 @@ pub(super) fn key_help_entries(view: UiView, read_only: bool) -> Vec<(&'static s
         ("Tab", "Cycle open inspector"),
         ("B  t", "Batch BEP or timeline"),
         ("PgUp PgDn", "Scroll BEP / overlay (g/G, ^u/^d)"),
-        ("L  b", "Log or bisect tree"),
+        ("L  b  S", "Log, bisect, or stack DAG"),
         ("f  D", "Failure or decisions"),
         ("y  Y", "Copy command or folder"),
         ("o  O", "Rex or trace viewer"),

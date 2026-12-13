@@ -6,6 +6,7 @@ pub mod inspect;
 mod overview;
 use overview::Overview;
 mod polish;
+mod stack_dag;
 pub mod swimlanes;
 mod theme;
 pub mod timeline;
@@ -362,6 +363,7 @@ pub struct AppState {
     pub active_lane: usize,
     pub lane_selected: [usize; 4],
     pub selected: usize,
+    pub stack_dag_selected: usize,
     pub overlay: OverlayMode,
     pub help: bool,
     pub search_mode: bool,
@@ -519,6 +521,76 @@ impl AppState {
             return true;
         }
         false
+    }
+
+    pub fn open_stack_dag(&mut self) {
+        if self.overlay == OverlayMode::StackDag {
+            self.overlay = OverlayMode::None;
+        } else {
+            stack_dag::select_current_in_dag(self);
+            self.overlay = OverlayMode::StackDag;
+        }
+        self.overlay_scroll.reset();
+    }
+
+    pub fn step_stack_dag(&mut self, delta: isize) {
+        let len = stack_dag::build_rows(self).len();
+        if len > 0 {
+            self.stack_dag_selected = self
+                .stack_dag_selected
+                .saturating_add_signed(delta)
+                .min(len - 1);
+        }
+    }
+
+    pub fn jump_to_stack_dag_selection(&mut self) -> bool {
+        let rows = stack_dag::build_rows(self);
+        let Some(row) = rows.get(self.stack_dag_selected) else {
+            self.overlay = OverlayMode::None;
+            return false;
+        };
+        let item_id = row.item_id.as_deref();
+        let lease_name = row.lease_name.as_deref();
+        match self.view {
+            UiView::Overview => {
+                if !self.overview.select_by_identity(item_id, lease_name) {
+                    self.overview.tab = 0;
+                    self.search_query.clear();
+                    Overview::rebuild(self, true);
+                    self.overview.select_by_identity(item_id, lease_name);
+                }
+            }
+            UiView::Swimlanes => {
+                let lanes = swimlanes::build_lanes(self);
+                'outer: for (l, entries) in lanes.iter().enumerate() {
+                    for (r, e) in entries.iter().enumerate() {
+                        let matched = match e {
+                            swimlanes::LaneEntry::Item(i) => item_id.is_some_and(|id| i.id == id),
+                            swimlanes::LaneEntry::Worktree(n, _) => {
+                                lease_name.is_some_and(|name| n.name == name)
+                            }
+                            _ => false,
+                        };
+                        if matched {
+                            self.active_lane = l;
+                            self.lane_selected[l] = r;
+                            break 'outer;
+                        }
+                    }
+                }
+            }
+            UiView::Classic => {
+                let list = self.selectable_rows();
+                if let Some(pos) = list.iter().position(|r| match r {
+                    SelectableRow::Item(i) => item_id.is_some_and(|id| i.id == id),
+                    SelectableRow::Stack(n) => lease_name.is_some_and(|name| n.name == name),
+                }) {
+                    self.selected = pos;
+                }
+            }
+        }
+        self.overlay = OverlayMode::None;
+        true
     }
 
     pub fn open_selected_inspector(&mut self) {
@@ -750,6 +822,12 @@ impl AppState {
                     });
                 }
                 items.push(ContextMenuItem {
+                    label: "Stack & Dependency DAG",
+                    shortcut: "S",
+                    action: ContextAction::StackDag,
+                    danger: false,
+                });
+                items.push(ContextMenuItem {
                     label: "Switch View",
                     shortcut: "v",
                     action: ContextAction::SwitchView,
@@ -818,7 +896,7 @@ impl AppState {
                         }
                     }
                 }
-                ClickTarget::MenuItem(_) => {}
+                ClickTarget::MenuItem(_) | ClickTarget::StackDagRow(_) => {}
             }
         }
         self.context_menu = Some(self.build_context_menu(col, row));
@@ -872,6 +950,23 @@ impl AppState {
             }
             self.context_menu = None;
             return true;
+        }
+
+        // Clicking inside StackDag overlay selects or double-click jumps; outside dismisses.
+        if self.overlay == OverlayMode::StackDag {
+            if let Some(ClickTarget::StackDagRow(idx)) = self.click_map.hit(col, row) {
+                let is_double = self.click_map.record_click(ClickTarget::StackDagRow(idx), now);
+                self.stack_dag_selected = idx;
+                if is_double {
+                    self.jump_to_stack_dag_selection();
+                }
+                return true;
+            }
+            if self.click_map.is_outside_modal(col, row) {
+                self.overlay = OverlayMode::None;
+                return true;
+            }
+            return false;
         }
 
         // Clicking outside an open modal / overlay dismisses it cleanly.
@@ -931,7 +1026,7 @@ impl AppState {
                     }
                 }
             }
-            ClickTarget::MenuItem(_) => {}
+            ClickTarget::MenuItem(_) | ClickTarget::StackDagRow(_) => {}
         }
         true
     }
@@ -1436,6 +1531,7 @@ fn execute_context_action(
                 Overview::rebuild(app, false);
             }
         }
+        ContextAction::StackDag => app.open_stack_dag(),
         ContextAction::Help => {
             app.overlay = OverlayMode::None;
             app.overlay_scroll.reset();
@@ -1472,6 +1568,7 @@ fn run_loop(
         active_lane: 1,
         lane_selected: [0; 4],
         selected: 0,
+        stack_dag_selected: 0,
         overlay: OverlayMode::None,
         help: false,
         search_mode: false,
@@ -1779,6 +1876,29 @@ fn run_loop(
                             if sync_inspector_fast(&mut app, &inspector_memo, paths) {
                                 inspector_dirty_since = Some(Instant::now());
                             }
+                        } else if app.overlay == OverlayMode::StackDag {
+                            match key.code {
+                                KeyCode::Char('q') => {
+                                    quit = true;
+                                    break;
+                                }
+                                KeyCode::Esc | KeyCode::Char('S') => {
+                                    app.overlay = OverlayMode::None;
+                                }
+                                KeyCode::Up | KeyCode::Char('k') => {
+                                    app.step_stack_dag(-1);
+                                }
+                                KeyCode::Down | KeyCode::Char('j') => {
+                                    app.step_stack_dag(1);
+                                }
+                                KeyCode::Enter => {
+                                    app.jump_to_stack_dag_selection();
+                                }
+                                _ => {}
+                            }
+                            if sync_inspector_fast(&mut app, &inspector_memo, paths) {
+                                inspector_dirty_since = Some(Instant::now());
+                            }
                         } else if app.overlay != OverlayMode::None
                             && app.overlay != OverlayMode::LiveBep
                             && app.overlay_scroll.handle_key(key.code, key.modifiers)
@@ -1870,6 +1990,9 @@ fn run_loop(
                                     }
                                     KeyCode::Char('D') => {
                                         app.overlay = toggle(app.overlay, OverlayMode::Decisions);
+                                    }
+                                    KeyCode::Char('S') => {
+                                        app.open_stack_dag();
                                     }
                                     KeyCode::Left | KeyCode::Char('h')
                                         if app.view == UiView::Swimlanes =>

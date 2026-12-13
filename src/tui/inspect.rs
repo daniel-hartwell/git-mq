@@ -21,6 +21,7 @@ pub enum OverlayMode {
     Timeline,
     Activity,
     Decisions,
+    StackDag,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]

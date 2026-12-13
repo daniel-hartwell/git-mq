@@ -80,6 +80,18 @@ impl Overview {
         }
     }
 
+    pub fn select_by_identity(&mut self, item_id: Option<&str>, lease_name: Option<&str>) -> bool {
+        if let Some(pos) = self.rows.iter().position(|(_, e)| match e {
+            LaneEntry::Item(i) => item_id.is_some_and(|id| i.id == id),
+            LaneEntry::Worktree(n, _) => lease_name.is_some_and(|name| n.name == name),
+            _ => false,
+        }) {
+            self.index = pos;
+            return true;
+        }
+        false
+    }
+
     pub fn rebuild(app: &mut AppState, reset: bool) {
         let [open, trees, running, landed] = build_lanes(app);
         let (mut queue, cards): (Vec<_>, _) = open
