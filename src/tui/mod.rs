@@ -930,7 +930,9 @@ impl AppState {
             MouseEventKind::Down(MouseButton::Right) => {
                 self.handle_right_click(mouse.column, mouse.row)
             }
-            MouseEventKind::Moved => self.handle_mouse_move(mouse.column, mouse.row),
+            MouseEventKind::Moved | MouseEventKind::Drag(_) => {
+                self.handle_mouse_move(mouse.column, mouse.row)
+            }
             _ => false,
         }
     }
@@ -1243,8 +1245,8 @@ fn collect_stack_tree(
 // (`?1003h`) is enabled ONLY while a right-click context menu is open.
 const MOUSE_ON: Print<&str> = Print("\x1b[?1000h\x1b[?1006h");
 const MOUSE_OFF: Print<&str> = Print("\x1b[?1003l\x1b[?1006l\x1b[?1000l");
-const MOUSE_MOTION_ON: Print<&str> = Print("\x1b[?1003h");
-const MOUSE_MOTION_OFF: Print<&str> = Print("\x1b[?1003l");
+const MOUSE_MOTION_ON: Print<&str> = Print("\x1b[?1003h\x1b[?1006h");
+const MOUSE_MOTION_OFF: Print<&str> = Print("\x1b[?1003l\x1b[?1000h\x1b[?1006h");
 
 pub fn run_tui(repo: &GitRepo, paths: &MqPaths) -> Result<()> {
     enable_raw_mode()?;

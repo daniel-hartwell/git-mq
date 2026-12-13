@@ -2402,6 +2402,24 @@ mod tests {
         // Hovering over the same row again is a no-op (returns false to avoid extra redraws).
         assert!(!app.handle_mouse(hover));
 
+        // Right-click-drag over another menu row also updates hover selection.
+        let retry_row = screen
+            .iter()
+            .position(|l| l.contains("Retry Submission"))
+            .expect("Retry row") as u16;
+        let drag = MouseEvent {
+            kind: MouseEventKind::Drag(crossterm::event::MouseButton::Right),
+            column: cancel_col,
+            row: retry_row,
+            modifiers: KeyModifiers::NONE,
+        };
+        assert!(app.handle_mouse(drag));
+        let sel = app.context_menu.as_ref().unwrap().selected;
+        assert_eq!(
+            app.context_menu.as_ref().unwrap().items[sel].label,
+            "Retry Submission"
+        );
+
         // On queued item "api-1" (which has linked worktree "api"), menu offers "Open Worktree in Rex".
         app.context_menu = None;
         app.selected = 0;
