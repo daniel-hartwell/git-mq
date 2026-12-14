@@ -654,7 +654,7 @@ pub fn record_landed(
             },
         );
     }
-    if !cfg.hooks.post_land.trim().is_empty() {
+    if !cfg.hooks.post_land.trim().is_empty() || !cfg.hooks.post_land_async.trim().is_empty() {
         let payload_path = paths.root.join("last_landed.json");
         let payload = serde_json::json!({
             "target_branch": target_branch,
@@ -663,12 +663,23 @@ pub fn record_landed(
         });
         if let Ok(b) = serde_json::to_vec(&payload) {
             let _ = write_atomic(&payload_path, &b);
-            let _ = run_hook(
-                &cfg.hooks.post_land,
-                repo.root(),
-                "MQ_LANDED_JSON",
-                &payload_path.display().to_string(),
-            );
+            let payload_str = payload_path.display().to_string();
+            if !cfg.hooks.post_land.trim().is_empty() {
+                let _ = run_hook(
+                    &cfg.hooks.post_land,
+                    repo.root(),
+                    "MQ_LANDED_JSON",
+                    &payload_str,
+                );
+            }
+            if !cfg.hooks.post_land_async.trim().is_empty() {
+                let _ = crate::engine::sync::spawn_hook_detached(
+                    &cfg.hooks.post_land_async,
+                    repo.root(),
+                    "MQ_LANDED_JSON",
+                    &payload_str,
+                );
+            }
         }
     }
 }

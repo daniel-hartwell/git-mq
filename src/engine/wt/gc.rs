@@ -622,6 +622,30 @@ pub fn on_lease_claimed(
 }
 
 
+fn has_active_quarantine_for_lease(paths: &MqPaths, lease_name: &str) -> bool {
+    let Ok(entries) = fs::read_dir(&paths.failures_dir) else {
+        return false;
+    };
+    for ent in entries.flatten() {
+        let path = ent.path();
+        if path.extension().and_then(|e| e.to_str()) != Some("json") {
+            continue;
+        }
+        let Ok(raw) = fs::read_to_string(&path) else {
+            continue;
+        };
+        let Ok(rep) = serde_json::from_str::<FailureReport>(&raw) else {
+            continue;
+        };
+        if rep.kind != CARD_KIND_ABANDONED_WORKTREE
+            && (rep.slug == lease_name || rep.lease_id.as_deref() == Some(lease_name))
+        {
+            return true;
+        }
+    }
+    false
+}
+
 fn write_abandoned_card(
     repo: &GitRepo,
     paths: &MqPaths,
@@ -631,6 +655,10 @@ fn write_abandoned_card(
     prev_owner: Option<&str>,
     summary: &str,
 ) -> Result<PathBuf> {
+    let card_id = wt_card_id(&lease.name);
+    if has_active_quarantine_for_lease(paths, &lease.name) {
+        return Ok(paths.failure_path(&card_id));
+    }
     let wt_path = Path::new(&lease.path);
     let head_sha = if wt_path.exists() {
         GitRepo::run_git(wt_path, &["rev-parse", "--verify", "HEAD"])

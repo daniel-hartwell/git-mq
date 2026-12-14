@@ -207,6 +207,8 @@ pub struct ActiveBatch {
     pub current_gate: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub bisect_tree: Option<BisectNode>,
+    #[serde(default)]
+    pub fast_lane_overtakes: usize,
 }
 
 /// Structured audit event appended to `events.jsonl`.

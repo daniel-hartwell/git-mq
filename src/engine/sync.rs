@@ -41,6 +41,19 @@ pub fn run_hook_envs(cmd: &str, cwd: &Path, envs: &[(&str, &str)]) -> Result<()>
     Ok(())
 }
 
+/// Spawn a configured shell hook detached in the background (non-blocking, stdio redirected to null).
+pub fn spawn_hook_detached(cmd: &str, cwd: &Path, env_key: &str, env_val: &str) -> Result<()> {
+    let mut command = shell_command(cmd);
+    command
+        .current_dir(cwd)
+        .env(env_key, env_val)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null());
+    let _child = command.spawn()?;
+    Ok(())
+}
+
 /// Resolve the newest known target SHA (preferring fetched remote tracking ref).
 pub fn latest_target_sha(repo: &GitRepo, remote: Option<&str>, target_branch: &str) -> String {
     if let Some(rem) = remote {

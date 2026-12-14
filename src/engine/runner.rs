@@ -38,6 +38,8 @@ pub struct GateRunContext<'a> {
     pub verify_mode: &'a str,
     /// Deduped union of `verify` targets when `verify_mode == "scoped"`.
     pub scoped_targets: Option<&'a [String]>,
+    /// Optional per-target Bazel/build tags used by `GateConfig::{include_tags, exclude_tags}`.
+    pub target_tags: Option<&'a HashMap<String, Vec<String>>>,
     /// Universe target patterns when `verify_mode == "full"`.
     pub full_targets: Option<&'a [String]>,
     pub base_sha: Option<&'a str>,
@@ -238,14 +240,24 @@ fn run_single_gate(
         ctx.verify_mode
     };
     let mut targets_file: Option<PathBuf> = None;
+    let filtered_scoped: Vec<String> = if verify_mode == "scoped" {
+        filter_targets_by_tags(
+            ctx.scoped_targets.unwrap_or(&[]),
+            ctx.target_tags,
+            &gate.include_tags,
+            &gate.exclude_tags,
+        )
+    } else {
+        Vec::new()
+    };
     let verify_targets: &[String] = if verify_mode == "scoped" {
-        ctx.scoped_targets.unwrap_or(&[])
+        &filtered_scoped
     } else {
         ctx.full_targets.unwrap_or(&[])
     };
     if gate.scope == GateScope::Impact {
         if verify_mode == "scoped" {
-            let list = ctx.scoped_targets.unwrap_or(&[]);
+            let list = &filtered_scoped;
             if list.is_empty() {
                 let msg = format!(
                     "[git-mq] skipped gate '{}' (no affected verify targets)\n",
@@ -352,16 +364,22 @@ fn run_single_gate(
             });
         }
 
-        let is_transient = !timed_out
-            && attempt < max_attempts
-            && (last_code.is_some_and(|c| gate.retry_exit_codes.contains(&c))
-                || matches_retry_pattern(&gate.retry_patterns, &exec_out.output));
+        let retry_reason: Option<String> = if !timed_out && attempt < max_attempts {
+            if let Some(code) = last_code.filter(|c| gate.retry_exit_codes.contains(c)) {
+                Some(format!("exit_code={code}"))
+            } else {
+                matched_retry_pattern(&gate.retry_patterns, &exec_out.output)
+                    .map(|pat| format!("pattern={pat:?}"))
+            }
+        } else {
+            None
+        };
 
-        if is_transient {
+        if let Some(reason) = retry_reason {
             // Capped exponential backoff: 200ms, 400ms, 800ms, ... capped at 5000ms.
             let backoff_ms = (200u64 << (attempt - 1).min(5)).min(5000);
             let note = format!(
-                "[git-mq] gate '{}' hit transient failure (exit {:?}); retrying in {}ms\n",
+                "[git-mq] gate '{}' hit transient failure ({reason}, exit {:?}); retrying in {}ms\n",
                 gate.name, last_code, backoff_ms
             );
             append_log(&log_path, &note);
@@ -403,14 +421,41 @@ fn run_single_gate(
     })
 }
 
-fn matches_retry_pattern(patterns: &[String], output: &str) -> bool {
+fn filter_targets_by_tags(
+    targets: &[String],
+    target_tags: Option<&HashMap<String, Vec<String>>>,
+    include_tags: &[String],
+    exclude_tags: &[String],
+) -> Vec<String> {
+    if include_tags.is_empty() && exclude_tags.is_empty() {
+        return targets.to_vec();
+    }
+    let Some(tag_map) = target_tags else {
+        return targets.to_vec();
+    };
+    targets
+        .iter()
+        .filter(|lbl| {
+            let tags = tag_map.get(lbl.as_str()).map(Vec::as_slice).unwrap_or(&[]);
+            let included = include_tags.is_empty()
+                || include_tags.iter().any(|want| tags.iter().any(|t| t == want));
+            let excluded = exclude_tags
+                .iter()
+                .any(|ban| tags.iter().any(|t| t == ban));
+            included && !excluded
+        })
+        .cloned()
+        .collect()
+}
+
+fn matched_retry_pattern<'a>(patterns: &'a [String], output: &str) -> Option<&'a str> {
     if patterns.is_empty() || output.is_empty() {
-        return false;
+        return None;
     }
     let lower = output.to_ascii_lowercase();
-    patterns.iter().any(|p| {
-        let needle = p.trim().to_ascii_lowercase();
-        !needle.is_empty() && lower.contains(&needle)
+    patterns.iter().find_map(|p| {
+        let needle = p.trim();
+        (!needle.is_empty() && lower.contains(&needle.to_ascii_lowercase())).then_some(needle)
     })
 }
 
@@ -482,6 +527,8 @@ mod tests {
             needs: needs.iter().map(|s| (*s).to_string()).collect(),
             paths: Vec::new(),
             scope: GateScope::Full,
+            include_tags: Vec::new(),
+            exclude_tags: Vec::new(),
             summary_format: SummaryFormat::Json,
             workers: 1,
             timeout_secs: 60,
@@ -503,6 +550,31 @@ mod tests {
         assert!(gate_matches_paths(&["src/**".into()], &["src/lib.rs".into()]).unwrap());
         assert!(!gate_matches_paths(&["src/**".into()], &["README.md".into()]).unwrap());
         assert!(gate_matches_paths(&[], &["README.md".into()]).unwrap());
+    }
+
+    #[test]
+    fn tag_filtering_supports_exclusion_and_multi_gate_overlap() {
+        let targets = vec![
+            "//a:linux_only".to_string(),
+            "//b:win_only".to_string(),
+            "//c:cross_plat".to_string(),
+        ];
+        let mut tags = HashMap::new();
+        tags.insert("//a:linux_only".into(), vec!["linux".into()]);
+        tags.insert("//b:win_only".into(), vec!["windows".into()]);
+        tags.insert(
+            "//c:cross_plat".into(),
+            vec!["linux".into(), "windows".into()],
+        );
+
+        let linux_exclusive = filter_targets_by_tags(&targets, Some(&tags), &[], &["windows".into()]);
+        assert_eq!(linux_exclusive, vec!["//a:linux_only"]);
+
+        let linux_inclusive = filter_targets_by_tags(&targets, Some(&tags), &["linux".into()], &[]);
+        assert_eq!(linux_inclusive, vec!["//a:linux_only", "//c:cross_plat"]);
+
+        let windows_gate = filter_targets_by_tags(&targets, Some(&tags), &["windows".into()], &[]);
+        assert_eq!(windows_gate, vec!["//b:win_only", "//c:cross_plat"]);
     }
 
     #[test]
@@ -546,6 +618,8 @@ mod tests {
             needs: Vec::new(),
             paths: Vec::new(),
             scope: GateScope::Impact,
+            include_tags: Vec::new(),
+            exclude_tags: Vec::new(),
             summary_format: SummaryFormat::Json,
             workers: 1,
             timeout_secs: 30,
@@ -565,6 +639,7 @@ mod tests {
                 changed_paths: &["site/index.html".into()],
                 verify_mode: "scoped",
                 scoped_targets: Some(&targets),
+                target_tags: None,
                 full_targets: None,
                 base_sha: None,
                 candidate_sha: None,

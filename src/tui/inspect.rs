@@ -299,6 +299,7 @@ mod tests {
                 elapsed_secs: 5,
             }],
             bisect_tree: None,
+            fast_lane_overtakes: 0,
         };
         let st = load_live_verify_status(&paths, Some(&batch));
         assert_eq!(st.batch_number, Some(7));

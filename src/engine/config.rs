@@ -85,6 +85,8 @@ pub struct ImpactConfig {
     pub fast_lane_max_targets: usize,
     /// Maximum seconds a barrier/heavy commit may be deferred past faster queued commits (`0` disables).
     pub max_defer_secs: u64,
+    /// Maximum consecutive fast-lane overtakes allowed while a heavy batch is in flight (`0` disables cap).
+    pub fast_lane_max_overtakes: usize,
 }
 
 impl Default for ImpactConfig {
@@ -102,6 +104,7 @@ impl Default for ImpactConfig {
             schedule: ImpactScheduleMode::Auto,
             fast_lane_max_targets: 16,
             max_defer_secs: 300,
+            fast_lane_max_overtakes: 3,
         }
     }
 }
@@ -275,6 +278,12 @@ pub struct GateConfig {
     pub paths: Vec<String>,
     #[serde(default)]
     pub scope: GateScope,
+    /// Only run impacted targets carrying at least one of these tags (when tag metadata is present).
+    #[serde(default)]
+    pub include_tags: Vec<String>,
+    /// Exclude impacted targets carrying any of these tags (when tag metadata is present).
+    #[serde(default)]
+    pub exclude_tags: Vec<String>,
     #[serde(default)]
     pub summary_format: SummaryFormat,
     #[serde(default = "default_workers")]
@@ -378,6 +387,8 @@ impl Default for WorktreesConfig {
 pub struct HooksConfig {
     pub pre_submit: String,
     pub post_land: String,
+    /// Non-blocking `post_land` hook spawned detached (stdin/stdout/stderr null) so it never blocks the drainer.
+    pub post_land_async: String,
     pub on_fail: String,
     pub on_prune: String,
     pub on_abandon: String,
@@ -455,6 +466,8 @@ pub fn load_trusted_config(
             needs: Vec::new(),
             paths: Vec::new(),
             scope: GateScope::Full,
+            include_tags: Vec::new(),
+            exclude_tags: Vec::new(),
             summary_format: SummaryFormat::Json,
             workers: 1,
             timeout_secs: default_timeout_secs(),

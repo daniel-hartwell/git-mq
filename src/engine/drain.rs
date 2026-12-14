@@ -245,6 +245,7 @@ pub fn drain_once(repo: &GitRepo, paths: &MqPaths, opts: &DrainOptions) -> Resul
                     outcome: "testing".into(),
                     children: Vec::new(),
                 }),
+                fast_lane_overtakes: 0,
             });
             Ok(Phase1::Batch {
                 batch_number,
@@ -648,6 +649,7 @@ fn verify_and_land_sub_batch(
             changed_paths: &changed,
             verify_mode,
             scoped_targets: scoped_targets_vec.as_deref(),
+            target_tags: None,
             full_targets: full_targets_vec.as_deref(),
             base_sha: Some(base_sha),
             candidate_sha: Some(&candidate_sha),

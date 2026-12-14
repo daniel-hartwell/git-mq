@@ -1687,6 +1687,7 @@ mod tests {
             current_gate: Some("unit".into()),
             gates: vec![GateProgress { name: "unit".into(), status: "running".into(), elapsed_secs: 2 }],
             bisect_tree: None,
+            fast_lane_overtakes: 0,
         });
         app.overview.blocked.push(("api-1".into(), "bad-2".into()));
         app.queue.items[0].title = Some("界".repeat(120));
@@ -1773,7 +1774,7 @@ mod tests {
         app.queue.items.push(testing);
         app.queue.active_batch = Some(ActiveBatch {
             batch_number: 6, items: vec!["testing".into()], started_at: 124,
-            gates: vec![], base_sha: "abc123".into(), current_gate: Some("verify".into()), bisect_tree: None,
+            gates: vec![], base_sha: "abc123".into(), current_gate: Some("verify".into()), bisect_tree: None, fast_lane_overtakes: 0,
         });
         let mut reader = BatchReader::default();
         Overview::rebuild(&mut app,true);
