@@ -69,7 +69,7 @@ pub fn latest_target_sha(repo: &GitRepo, remote: Option<&str>, target_branch: &s
 /// for managed leased worktrees created via `git mq wt`).
 pub fn sync_worktree(repo: &GitRepo, local_only: bool) -> Result<SyncReport> {
     let (boot_cfg, _, remote, target_branch) = load_trusted_target_config(repo, local_only)?;
-    if !repo.is_worktree_clean()? {
+    if !repo.is_worktree_clean_ignoring_managed_dir(&boot_cfg.worktrees.dir)? {
         bail!("working tree has uncommitted changes (commit or stash before running `git mq sync`)");
     }
     if let Some(ref rem) = remote {

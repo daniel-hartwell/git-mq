@@ -48,6 +48,27 @@ pub struct GitRepo {
     common_dir: PathBuf,
 }
 
+/// Resolve `.` and `..` components without touching the filesystem.
+fn normalize_lexically(path: &Path) -> PathBuf {
+    let mut out = PathBuf::new();
+    for comp in path.components() {
+        match comp {
+            std::path::Component::CurDir => {}
+            std::path::Component::ParentDir => {
+                out.pop();
+            }
+            other => out.push(other.as_os_str()),
+        }
+    }
+    out
+}
+
+/// Whether `path` (as printed by `git status`) is `dir` itself or lies inside it.
+fn is_same_or_inside(path: &str, dir: &str) -> bool {
+    let path = path.trim_end_matches('/');
+    path == dir || path.strip_prefix(dir).is_some_and(|rest| rest.starts_with('/'))
+}
+
 impl GitRepo {
     pub fn discover(start_dir: &Path) -> Result<Self> {
         let top = GitRepo::run_git(start_dir, &["rev-parse", "--show-toplevel"])
@@ -129,6 +150,73 @@ impl GitRepo {
     pub fn is_worktree_clean(&self) -> Result<bool> {
         let out = GitRepo::run_git(&self.root, &["status", "--porcelain"])?;
         Ok(out.trim().is_empty())
+    }
+
+    /// Like [`GitRepo::is_worktree_clean`], but untracked entries inside the managed
+    /// worktrees directory (`[worktrees] dir`, resolved against the main checkout) do not
+    /// count as changes.
+    ///
+    /// `git mq wt new` creates leased worktrees under that directory inside the main
+    /// checkout. Unless the repository ignores it, `git status` then lists it as untracked
+    /// (`?? .worktrees/`), which made `submit` and `sync` refuse a clean checkout with
+    /// "working tree has uncommitted changes" while any leased worktree existed.
+    /// Tracked modifications under that directory, and every other change, still count.
+    pub fn is_worktree_clean_ignoring_managed_dir(&self, worktrees_dir: &str) -> Result<bool> {
+        let Some(managed) = self.managed_worktrees_rel_path(worktrees_dir) else {
+            return self.is_worktree_clean();
+        };
+        // `-z` keeps paths unquoted; paths are relative to the top of this worktree.
+        let out = GitRepo::run_git(
+            &self.root,
+            &["status", "--porcelain", "-z", "--untracked-files=normal"],
+        )?;
+        let mut records = out.split('\0').filter(|r| !r.is_empty());
+        while let Some(record) = records.next() {
+            if record.len() < 3 {
+                continue;
+            }
+            let (xy, path) = record.split_at(2);
+            let path = &path[1..];
+            let bytes = xy.as_bytes();
+            if bytes.contains(&b'R') || bytes.contains(&b'C') {
+                // Rename/copy records carry the original path as the next NUL field.
+                records.next();
+            }
+            if xy == "??" && is_same_or_inside(path, &managed) {
+                continue;
+            }
+            return Ok(false);
+        }
+        Ok(true)
+    }
+
+    /// The managed worktrees directory as a `/`-separated path relative to this worktree's
+    /// root, or `None` when it lies outside this worktree (for example from inside a linked
+    /// worktree) or is the worktree root itself.
+    fn managed_worktrees_rel_path(&self, worktrees_dir: &str) -> Option<String> {
+        let dir = worktrees_dir.trim();
+        if dir.is_empty() {
+            return None;
+        }
+        let dir_path = Path::new(dir);
+        let abs = if dir_path.is_absolute() {
+            dir_path.to_path_buf()
+        } else {
+            self.main_root().join(dir_path)
+        };
+        let abs = normalize_lexically(&abs);
+        let root = normalize_lexically(&self.root);
+        let rel = abs.strip_prefix(&root).ok()?;
+        let rel = rel
+            .components()
+            .map(|c| c.as_os_str().to_string_lossy().into_owned())
+            .collect::<Vec<_>>()
+            .join("/");
+        if rel.is_empty() || rel == "." {
+            None
+        } else {
+            Some(rel)
+        }
     }
 
     pub fn rev_parse(&self, spec: &str) -> Result<String> {

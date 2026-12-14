@@ -114,7 +114,7 @@ pub fn submit_item(repo: &GitRepo, paths: &MqPaths, opts: &SubmitOptions) -> Res
     let (cfg, _, target_remote, target_branch) =
         load_trusted_target_config(repo, opts.local_only)?;
 
-    if !opts.allow_dirty && !repo.is_worktree_clean()? {
+    if !opts.allow_dirty && !repo.is_worktree_clean_ignoring_managed_dir(&cfg.worktrees.dir)? {
         bail!("working tree has uncommitted changes (commit first or pass --allow-dirty)");
     }
 

@@ -4023,3 +4023,72 @@ exec git worktree add "$@"
         .join(".git")
         .exists());
 }
+
+/// `git mq wt new` puts leased worktrees under `[worktrees] dir` inside the main checkout.
+/// While a lease exists and that directory is not ignored, `git status` lists it as
+/// untracked, but `submit` and `sync` from the main checkout must still treat the tree as
+/// clean. Real uncommitted changes must still be refused.
+#[test]
+fn t50_managed_worktrees_dir_does_not_make_main_checkout_dirty() {
+    let cfg = r#"
+[queue]
+auto_drain = false
+
+[[gates]]
+name = "verify"
+run = "true"
+"#;
+    let f = TestRepo::new(cfg);
+    let lease = f.mq_json(&["wt", "new", "agent-a", "--owner", "ag1"]);
+    let lease_path = PathBuf::from(lease["lease"]["path"].as_str().unwrap());
+    assert!(lease_path.exists());
+    let status = git(&f.work, &["status", "--porcelain"]);
+    assert!(
+        status.contains(".worktrees/"),
+        "precondition: managed dir shows as untracked, got {status:?}"
+    );
+
+    // sync from the main checkout while the lease exists.
+    let (code, out, err) = f.mq(&["sync"]);
+    assert_eq!(code, 0, "sync refused: {out} {err}");
+
+    // submit from the main checkout while the lease exists.
+    fs::write(f.work.join("root.txt"), "root\n").unwrap();
+    git(&f.work, &["add", "root.txt"]);
+    git(&f.work, &["commit", "-m", "root change"]);
+    let (code, out, err) = f.mq(&["submit"]);
+    assert_eq!(code, 0, "submit refused: {out} {err}");
+
+    // An unrelated untracked file is still a dirty tree.
+    fs::write(f.work.join("scratch.txt"), "scratch\n").unwrap();
+    let (code, _, err) = f.mq(&["submit"]);
+    assert_ne!(
+        code, 0,
+        "untracked file outside the managed dir must be refused"
+    );
+    assert!(err.contains("uncommitted changes"), "unexpected error: {err}");
+    let (code, _, err) = f.mq(&["sync"]);
+    assert_ne!(code, 0, "sync must still refuse unrelated untracked files");
+    assert!(err.contains("uncommitted changes"), "unexpected error: {err}");
+    fs::remove_file(f.work.join("scratch.txt")).unwrap();
+
+    // A modified tracked file is still a dirty tree.
+    fs::write(f.work.join("shared.txt"), "edited\n").unwrap();
+    let (code, _, err) = f.mq(&["submit"]);
+    assert_ne!(code, 0, "modified tracked file must be refused");
+    assert!(err.contains("uncommitted changes"), "unexpected error: {err}");
+    git(&f.work, &["checkout", "--", "shared.txt"]);
+
+    // The leased worktree itself keeps its own dirty check.
+    fs::write(lease_path.join("wip.txt"), "wip\n").unwrap();
+    let out = bin_cmd()
+        .current_dir(&lease_path)
+        .arg("submit")
+        .output()
+        .expect("spawn git-mq");
+    assert!(
+        !out.status.success(),
+        "dirty leased worktree must be refused"
+    );
+    assert!(String::from_utf8_lossy(&out.stderr).contains("uncommitted changes"));
+}
