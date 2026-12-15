@@ -76,7 +76,9 @@ pub fn serve_stdio(repo: &GitRepo, paths: &MqPaths) -> Result<()> {
             "tools/call" => {
                 let name = params.get("name").and_then(|v| v.as_str()).unwrap_or("");
                 let args = params.get("arguments").cloned().unwrap_or(json!({}));
-                match dispatch_tool(repo, paths, name, &args) {
+                match validate_tool_args(name, &args)
+                    .and_then(|()| dispatch_tool(repo, paths, name, &args))
+                {
                     Ok(payload) => json!({
                         "jsonrpc": "2.0",
                         "id": req_id,
@@ -265,6 +267,112 @@ fn tool_definitions() -> Value {
             }
         }
     ])
+}
+
+#[derive(Clone, Copy)]
+enum ArgKind {
+    Str,
+    Bool,
+    UInt,
+    StrArray,
+}
+
+/// Expected argument types for each tool, mirroring the `inputSchema` from `tools/list`.
+fn tool_arg_kinds(name: &str) -> Option<&'static [(&'static str, ArgKind)]> {
+    use ArgKind::*;
+    Some(match name {
+        "mq_submit" => &[
+            ("branch", Str),
+            ("name", Str),
+            ("priority", Str),
+            ("after", StrArray),
+            ("replaces", Str),
+            ("owner", Str),
+            ("session", Str),
+            ("local_only", Bool),
+            ("allow_dirty", Bool),
+            ("no_preflight", Bool),
+            ("drain", Bool),
+            ("wait", Bool),
+            ("timeout_secs", UInt),
+            ("poll_ms", UInt),
+        ],
+        "mq_failures" => &[("latest", Bool), ("id", Str)],
+        "mq_retry" | "mq_cancel" => &[("id", Str), ("local_only", Bool)],
+        "mq_claim" => &[
+            ("id", Str),
+            ("owner", Str),
+            ("session", Str),
+            ("ttl", UInt),
+            ("local_only", Bool),
+        ],
+        "mq_sync" => &[("local_only", Bool)],
+        "mq_wt_new" => &[
+            ("name", Str),
+            ("from", StrArray),
+            ("after", StrArray),
+            ("path", Str),
+            ("ttl", UInt),
+            ("owner", Str),
+            ("session", Str),
+            ("pid", UInt),
+        ],
+        "mq_wt_renew" => &[("name", Str), ("ttl", UInt)],
+        "mq_wt_rm" => &[("name", Str), ("archive", Bool), ("force", Bool)],
+        "mq_impact" => &[("ref_a", Str), ("ref_b", Str), ("local_only", Bool)],
+        "mq_status" | "mq_stats" | "mq_wt_dag" => &[],
+        _ => return None,
+    })
+}
+
+/// Reject `arguments` that do not match the tool's schema instead of silently ignoring them.
+///
+/// Dispatch reads arguments with typed accessors (`as_str`, `as_array`, `as_bool`, ...), so a
+/// mistyped value such as `"after": "item-id"` used to be dropped: the submit succeeded without
+/// the requested dependency. An unknown `priority` likewise fell back to `normal`, while the CLI
+/// rejects it. Missing arguments and explicit `null` keep their previous default behavior.
+fn validate_tool_args(name: &str, args: &Value) -> Result<()> {
+    let Some(kinds) = tool_arg_kinds(name) else {
+        // Unknown tools are reported by `dispatch_tool`.
+        return Ok(());
+    };
+    if args.is_null() {
+        return Ok(());
+    }
+    if !args.is_object() {
+        anyhow::bail!("'arguments' must be an object");
+    }
+    for (key, kind) in kinds {
+        let Some(v) = args.get(*key) else { continue };
+        if v.is_null() {
+            continue;
+        }
+        let ok = match kind {
+            ArgKind::Str => v.is_string(),
+            ArgKind::Bool => v.is_boolean(),
+            ArgKind::UInt => v.as_u64().is_some(),
+            ArgKind::StrArray => v
+                .as_array()
+                .is_some_and(|arr| arr.iter().all(Value::is_string)),
+        };
+        if !ok {
+            let expected = match kind {
+                ArgKind::Str => "a string",
+                ArgKind::Bool => "a boolean",
+                ArgKind::UInt => "a non-negative integer",
+                ArgKind::StrArray => "an array of strings",
+            };
+            anyhow::bail!("invalid argument '{key}' for '{name}': expected {expected}, got {v}");
+        }
+    }
+    if name == "mq_submit" {
+        if let Some(p) = args.get("priority").and_then(|v| v.as_str()) {
+            if Priority::parse_str(p).is_none() {
+                anyhow::bail!("invalid priority '{p}' (use low|normal|high|urgent)");
+            }
+        }
+    }
+    Ok(())
 }
 
 fn dispatch_tool(repo: &GitRepo, paths: &MqPaths, name: &str, args: &Value) -> Result<Value> {

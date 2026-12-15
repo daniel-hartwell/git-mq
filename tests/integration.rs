@@ -4092,3 +4092,166 @@ run = "true"
     );
     assert!(String::from_utf8_lossy(&out.stderr).contains("uncommitted changes"));
 }
+
+#[test]
+fn t51_mcp_rejects_mistyped_tool_arguments_instead_of_ignoring_them() {
+    let cfg = r#"
+[queue]
+auto_drain = false
+
+[[gates]]
+name = "verify"
+run = "true"
+"#;
+    let f = TestRepo::new(cfg);
+    let parent = f.submit("main", "parent", &[]);
+
+    let mcp_calls = |calls: &[(&str, Value)]| -> Vec<Value> {
+        let mut child = bin_cmd()
+            .current_dir(&f.work)
+            .arg("mcp")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("spawn git-mq mcp");
+        {
+            let stdin = child.stdin.as_mut().unwrap();
+            for (i, (name, args)) in calls.iter().enumerate() {
+                let req = serde_json::json!({
+                    "jsonrpc": "2.0",
+                    "id": i + 1,
+                    "method": "tools/call",
+                    "params": { "name": name, "arguments": args }
+                });
+                writeln!(stdin, "{req}").unwrap();
+            }
+        }
+        let out = child.wait_with_output().unwrap();
+        assert!(out.status.success());
+        String::from_utf8_lossy(&out.stdout)
+            .lines()
+            .map(|l| serde_json::from_str(l).unwrap())
+            .collect()
+    };
+    let items = || -> Vec<(String, Vec<String>, String)> {
+        f.mq_json(&["status"])["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|i| {
+                (
+                    i["id"].as_str().unwrap().to_string(),
+                    i["after"]
+                        .as_array()
+                        .unwrap()
+                        .iter()
+                        .map(|d| d.as_str().unwrap().to_string())
+                        .collect(),
+                    i["priority"].as_str().unwrap().to_string(),
+                )
+            })
+            .collect()
+    };
+    let commit = |file: &str| {
+        fs::write(f.work.join(file), format!("{file}\n")).unwrap();
+        git(&f.work, &["add", file]);
+        git(&f.work, &["commit", "-m", file]);
+    };
+
+    // Each mistyped argument must be reported as a tool error, like the CLI rejects bad flags.
+    let bad: Vec<(&str, Value)> = vec![
+        // `after` as a bare string (schema says array of strings).
+        (
+            "mq_submit",
+            serde_json::json!({ "name": "child", "after": parent }),
+        ),
+        // Unknown priority (the CLI errors with "invalid priority").
+        (
+            "mq_submit",
+            serde_json::json!({ "name": "urg", "priority": "urgnet" }),
+        ),
+        // `replaces` as an array instead of a string.
+        (
+            "mq_submit",
+            serde_json::json!({ "name": "rep", "replaces": [parent] }),
+        ),
+        // Non-string element inside `after`.
+        (
+            "mq_submit",
+            serde_json::json!({ "name": "mix", "after": [parent, 5] }),
+        ),
+        // `wait` as the string "true".
+        (
+            "mq_submit",
+            serde_json::json!({ "name": "w", "wait": "true" }),
+        ),
+        // `from` as a bare string for mq_wt_new.
+        (
+            "mq_wt_new",
+            serde_json::json!({ "name": "mcp-bad-wt", "from": "parent" }),
+        ),
+        // `archive` as the string "true" for mq_wt_rm.
+        (
+            "mq_wt_rm",
+            serde_json::json!({ "name": "mcp-bad-wt", "archive": "true" }),
+        ),
+        // arguments that are not an object.
+        ("mq_status", serde_json::json!([])),
+    ];
+    let responses = mcp_calls(&bad);
+    assert_eq!(responses.len(), bad.len());
+    for ((tool, args), resp) in bad.iter().zip(&responses) {
+        assert_eq!(
+            resp["result"]["isError"],
+            Value::Bool(true),
+            "{tool} {args} should be rejected, got {resp}"
+        );
+    }
+    let prio_err = responses[1]["result"]["content"][0]["text"]
+        .as_str()
+        .unwrap();
+    assert!(
+        prio_err.contains("invalid priority 'urgnet'"),
+        "unexpected priority error: {prio_err}"
+    );
+
+    // None of the rejected submits may have been enqueued, and no worktree was created.
+    let queued = items();
+    assert_eq!(
+        queued.iter().map(|i| i.0.as_str()).collect::<Vec<_>>(),
+        vec![parent.as_str()],
+        "rejected MCP submits must not enqueue items: {queued:?}"
+    );
+    assert!(!f.work.join(".worktrees").join("mcp-bad-wt").exists());
+
+    // Well-typed arguments keep working, including explicit nulls for optional fields.
+    commit("ok.txt");
+    let good: Vec<(&str, Value)> = vec![
+        (
+            "mq_submit",
+            serde_json::json!({ "name": "good", "after": [parent], "priority": "HIGH", "replaces": null }),
+        ),
+        ("mq_status", serde_json::json!(null)),
+        (
+            "mq_wt_new",
+            serde_json::json!({ "name": "mcp-good-wt", "ttl": 600 }),
+        ),
+    ];
+    let responses = mcp_calls(&good);
+    for resp in &responses {
+        assert!(
+            resp["result"].get("isError").is_none(),
+            "valid MCP call failed: {resp}"
+        );
+    }
+    let submitted: Value = serde_json::from_str(
+        responses[0]["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(submitted["after"], serde_json::json!([parent]));
+    assert_eq!(submitted["priority"], "high");
+    assert!(f.work.join(".worktrees").join("mcp-good-wt").exists());
+}
