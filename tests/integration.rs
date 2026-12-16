@@ -4255,3 +4255,161 @@ run = "true"
     assert_eq!(submitted["priority"], "high");
     assert!(f.work.join(".worktrees").join("mcp-good-wt").exists());
 }
+
+/// `submit --after <dep>` must reject a dependency that names neither a queue item id nor a
+/// worktree lease: such an item would otherwise stay `queued` forever (deferred on every drain).
+/// Valid references (item ids in any state, lease names not yet submitted) must keep working.
+#[test]
+fn t52_submit_rejects_after_dependency_that_can_never_resolve() {
+    let cfg = r#"
+[queue]
+auto_drain = false
+
+[[gates]]
+name = "verify"
+run = "true"
+"#;
+    let f = TestRepo::new(cfg);
+    let parent = f.submit("main", "parent", &[]);
+    let queue_refs = || git(&f.work, &["for-each-ref", "--format=%(refname)", "refs/mq/queue"]);
+    let item_ids = || -> Vec<String> {
+        f.mq_json(&["status"])["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|i| i["id"].as_str().unwrap().to_string())
+            .collect()
+    };
+    let landed = |dr: &Value| -> Vec<String> {
+        dr["landed"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|v| v.as_str().unwrap().to_string())
+            .collect()
+    };
+
+    // 1. Unknown id: rejected, nothing enqueued, no queue ref published.
+    f.commit_branch("typo", &[("typo.txt", "1\n")]);
+    let refs_before = queue_refs();
+    let (code, out, err) = f.mq(&["submit", "--branch", "typo", "--after", "does-not-exist"]);
+    assert_ne!(code, 0, "unknown --after must be rejected: {out}");
+    assert!(
+        err.contains("unknown --after dependency 'does-not-exist'"),
+        "stderr={err}"
+    );
+    assert_eq!(
+        queue_refs(),
+        refs_before,
+        "rejected submit must not publish a queue ref"
+    );
+    assert_eq!(item_ids(), vec![parent.clone()]);
+
+    // 2. Bare item name (slug) instead of the `<slug>-<sha>` id: rejected with the real id.
+    f.commit_branch("by-slug", &[("slug.txt", "1\n")]);
+    let (code, out, err) = f.mq(&["submit", "--branch", "by-slug", "--after", "parent"]);
+    assert_ne!(code, 0, "slug --after must be rejected: {out}");
+    assert!(err.contains("is an item name, not an id"), "stderr={err}");
+    assert!(
+        err.contains(&parent),
+        "stderr should name the item id {parent}: {err}"
+    );
+
+    // 3. MCP mq_submit goes through the same check.
+    let mut child = bin_cmd()
+        .current_dir(&f.work)
+        .arg("mcp")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn git-mq mcp");
+    {
+        let stdin = child.stdin.as_mut().unwrap();
+        let req = serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "tools/call",
+            "params": { "name": "mq_submit", "arguments": { "branch": "typo", "after": ["does-not-exist"] } }
+        });
+        writeln!(stdin, "{req}").unwrap();
+    }
+    let out = child.wait_with_output().expect("wait mcp");
+    let resp: Value = serde_json::from_slice(
+        String::from_utf8_lossy(&out.stdout)
+            .lines()
+            .next()
+            .unwrap()
+            .as_bytes(),
+    )
+    .unwrap();
+    assert_eq!(
+        resp["result"]["isError"],
+        serde_json::json!(true),
+        "mcp resp={resp}"
+    );
+    assert_eq!(item_ids(), vec![parent.clone()]);
+
+    // 4. `--after` a queued item id is accepted and lands after it.
+    f.commit_branch("child", &[("child.txt", "1\n")]);
+    let child_id = f.submit("child", "child", &["--after", &parent]);
+    let dr = f.mq_json(&["drain", "--once"]);
+    let l = landed(&dr);
+    assert!(
+        l.contains(&parent) && l.contains(&child_id),
+        "stacked child must land with its parent: {dr}"
+    );
+
+    // 5. `--after` an already landed item id is accepted and lands.
+    f.commit_branch("after-landed", &[("after-landed.txt", "1\n")]);
+    let after_landed = f.submit("after-landed", "after-landed", &["--after", &parent]);
+    let dr = f.mq_json(&["drain", "--once"]);
+    assert_eq!(landed(&dr), vec![after_landed.clone()], "dr={dr}");
+
+    // 6. `--after` a lease that has not submitted yet is accepted and waits for it.
+    let lease = f.mq_json(&["wt", "new", "leased-parent"]);
+    let lease_path = PathBuf::from(lease["lease"]["path"].as_str().unwrap());
+    fs::write(f.work.join("waits.txt"), "1\n").unwrap();
+    git(&f.work, &["add", "waits.txt"]);
+    git(&f.work, &["commit", "-m", "waits"]);
+    let waits_id = f.mq_json(&["submit", "--name", "waits-lease", "--after", "leased-parent"])["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let dr = f.mq_json(&["drain", "--once"]);
+    assert!(
+        landed(&dr).is_empty(),
+        "item after unsubmitted lease must wait: {dr}"
+    );
+    assert_eq!(
+        dr["quarantined"].as_array().unwrap().len(),
+        0,
+        "waiting item must not be quarantined: {dr}"
+    );
+
+    fs::write(lease_path.join("leased.txt"), "leased\n").unwrap();
+    git(&lease_path, &["add", "leased.txt"]);
+    git(&lease_path, &["commit", "-m", "leased parent"]);
+    let leased_id = mq_json_in(&lease_path, &["submit"])["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let dr = f.mq_json(&["drain", "--once"]);
+    let l = landed(&dr);
+    assert!(
+        l.contains(&leased_id) && l.contains(&waits_id),
+        "lease and its dependent must land: {dr}"
+    );
+
+    // 7. `--after` a landed lease name is accepted and lands.
+    fs::write(f.work.join("after-lease.txt"), "1\n").unwrap();
+    git(&f.work, &["add", "after-lease.txt"]);
+    git(&f.work, &["commit", "-m", "after landed lease"]);
+    let after_lease = f.mq_json(&["submit", "--name", "after-lease", "--after", "leased-parent"])
+        ["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let dr = f.mq_json(&["drain", "--once"]);
+    assert_eq!(landed(&dr), vec![after_lease], "dr={dr}");
+}

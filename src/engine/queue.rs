@@ -183,6 +183,36 @@ pub fn submit_item(repo: &GitRepo, paths: &MqPaths, opts: &SubmitOptions) -> Res
     let id = format!("{slug}-{short_sha}");
     let ref_name = format!("{}{id}", cfg.queue.normalized_ref_prefix());
 
+    // An explicit `--after` token must name a known queue item or worktree lease. A token that
+    // names neither (a typo, or the bare slug of an item instead of its `<slug>-<sha>` id) can
+    // never be satisfied: the scheduler skips it, but the drain-time dependency check keeps
+    // deferring the item, which then stays `queued` forever without any failure card.
+    if !opts.after.is_empty() {
+        let state = load_state(paths, repo, &target_branch, &target_sha, cfg.queue.batch_size);
+        let leases = wt::load_all_leases_unlocked(paths);
+        for dep in &opts.after {
+            let known = state.items.iter().any(|i| &i.id == dep)
+                || leases.iter().any(|l| &l.name == dep);
+            if !known {
+                let slug_matches: Vec<&str> = state
+                    .items
+                    .iter()
+                    .filter(|i| &i.slug == dep)
+                    .map(|i| i.id.as_str())
+                    .collect();
+                if slug_matches.is_empty() {
+                    bail!(
+                        "unknown --after dependency '{dep}': expected a queue item id or a worktree lease name"
+                    );
+                }
+                bail!(
+                    "unknown --after dependency '{dep}': '{dep}' is an item name, not an id; use the item id {}",
+                    slug_matches.join(" or ")
+                );
+            }
+        }
+    }
+
     if !cfg.hooks.pre_submit.trim().is_empty() {
         run_hook(&cfg.hooks.pre_submit, repo.root(), "MQ_SUBMIT_SHA", &sha)?;
     }
