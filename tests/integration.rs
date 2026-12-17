@@ -4413,3 +4413,161 @@ run = "true"
     let dr = f.mq_json(&["drain", "--once"]);
     assert_eq!(landed(&dr), vec![after_lease], "dr={dr}");
 }
+
+#[test]
+fn t53_submit_rejects_replaces_that_names_no_queue_item() {
+    let cfg = r#"
+[queue]
+auto_drain = false
+
+[[gates]]
+name = "verify"
+run = "test ! -f fail.flag"
+"#;
+    let f = TestRepo::new(cfg);
+    let queue_refs = || git(&f.work, &["for-each-ref", "--format=%(refname)", "refs/mq/queue"]);
+    let items = || -> Vec<(String, String)> {
+        f.mq_json(&["status"])["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|i| {
+                (
+                    i["id"].as_str().unwrap().to_string(),
+                    i["state"]["state"].as_str().unwrap().to_string(),
+                )
+            })
+            .collect()
+    };
+    let landed = |dr: &Value| -> Vec<String> {
+        dr["landed"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|v| v.as_str().unwrap().to_string())
+            .collect()
+    };
+
+    let old = f.submit("main", "old", &[]);
+    f.commit_branch("fix", &[("fix.txt", "1\n")]);
+    let typo = old[..old.len() - 1].to_string();
+
+    // 1. Typo in `--replaces`: rejected, nothing enqueued, no queue ref published, `old` untouched.
+    let refs_before = queue_refs();
+    let (code, out, err) = f.mq(&["submit", "--branch", "fix", "--name", "fix", "--replaces", &typo]);
+    assert_ne!(code, 0, "unknown --replaces must be rejected: {out}");
+    assert!(
+        err.contains(&format!("unknown --replaces item '{typo}'")),
+        "stderr={err}"
+    );
+    assert_eq!(
+        queue_refs(),
+        refs_before,
+        "rejected submit must not publish a queue ref"
+    );
+    assert_eq!(items(), vec![(old.clone(), "queued".to_string())]);
+
+    // 2. Bare item name (slug) instead of the `<slug>-<sha>` id: rejected with the real id.
+    let (code, out, err) = f.mq(&["submit", "--branch", "fix", "--name", "fix", "--replaces", "old"]);
+    assert_ne!(code, 0, "slug --replaces must be rejected: {out}");
+    assert!(err.contains("is an item name, not an id"), "stderr={err}");
+    assert!(
+        err.contains(&old),
+        "stderr should name the item id {old}: {err}"
+    );
+
+    // 3. MCP mq_submit goes through the same check.
+    let mut child = bin_cmd()
+        .current_dir(&f.work)
+        .arg("mcp")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn git-mq mcp");
+    {
+        let stdin = child.stdin.as_mut().unwrap();
+        let req = serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "tools/call",
+            "params": { "name": "mq_submit", "arguments": { "branch": "fix", "name": "fix", "replaces": typo } }
+        });
+        writeln!(stdin, "{req}").unwrap();
+    }
+    let out = child.wait_with_output().expect("wait mcp");
+    let resp: Value = serde_json::from_slice(
+        String::from_utf8_lossy(&out.stdout)
+            .lines()
+            .next()
+            .unwrap()
+            .as_bytes(),
+    )
+    .unwrap();
+    assert_eq!(
+        resp["result"]["isError"],
+        serde_json::json!(true),
+        "mcp resp={resp}"
+    );
+    assert_eq!(items(), vec![(old.clone(), "queued".to_string())]);
+
+    // 4. `--replaces` a queued item id still replaces it.
+    let new_id = f.submit("fix", "fix", &["--replaces", &old]);
+    let ids: Vec<String> = items().into_iter().map(|(id, _)| id).collect();
+    assert_eq!(ids, vec![new_id.clone()], "old queued item must be replaced");
+    let dr = f.mq_json(&["drain", "--once"]);
+    assert_eq!(landed(&dr), vec![new_id.clone()], "dr={dr}");
+
+    // 5. `--replaces` a quarantined item id still requeues the fix and retargets dependents.
+    f.commit_branch("bad", &[("fail.flag", "1\n")]);
+    let bad = f.submit("bad", "bad", &[]);
+    f.commit_branch("child", &[("child.txt", "1\n")]);
+    let child_id = f.submit("child", "child", &["--after", &bad]);
+    let dr = f.mq_json(&["drain", "--once"]);
+    assert!(landed(&dr).is_empty(), "bad must not land: {dr}");
+    f.commit_branch("good", &[("good.txt", "1\n")]);
+    let good = f.submit("good", "good", &["--replaces", &bad]);
+    let dr = f.mq_json(&["drain", "--once"]);
+    let l = landed(&dr);
+    assert!(
+        l.contains(&good) && l.contains(&child_id),
+        "fix and retargeted child must land: {dr}"
+    );
+
+    // 6. A leased worktree whose submission was quarantined resubmits its fix without an
+    //    explicit `--replaces`; the inherited replacement still works.
+    let lease = f.mq_json(&["wt", "new", "leased-fix"]);
+    let lease_path = PathBuf::from(lease["lease"]["path"].as_str().unwrap());
+    fs::write(lease_path.join("fail.flag"), "1\n").unwrap();
+    git(&lease_path, &["add", "fail.flag"]);
+    git(&lease_path, &["commit", "-m", "fails gate"]);
+    let leased_bad = mq_json_in(&lease_path, &["submit"])["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let dr = f.mq_json(&["drain", "--once"]);
+    assert_eq!(
+        dr["quarantined"].as_array().unwrap(),
+        &vec![Value::String(leased_bad.clone())],
+        "dr={dr}"
+    );
+    fs::remove_file(lease_path.join("fail.flag")).unwrap();
+    fs::write(lease_path.join("leased-ok.txt"), "ok\n").unwrap();
+    git(&lease_path, &["add", "-A"]);
+    git(&lease_path, &["commit", "-m", "fixed"]);
+    let leased_good = mq_json_in(&lease_path, &["submit"])["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let dr = f.mq_json(&["drain", "--once"]);
+    assert_eq!(landed(&dr), vec![leased_good.clone()], "dr={dr}");
+    let st = f.mq_json(&["status"]);
+    assert!(
+        !st["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|i| i["id"] == leased_bad),
+        "inherited replacement must retire the quarantined lease item: {st}"
+    );
+}

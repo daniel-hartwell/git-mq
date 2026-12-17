@@ -213,6 +213,33 @@ pub fn submit_item(repo: &GitRepo, paths: &MqPaths, opts: &SubmitOptions) -> Res
         }
     }
 
+    // An explicit `--replaces <id>` must name an existing queue item. An id that matches no item
+    // (a typo, or the bare slug of an item instead of its `<slug>-<sha>` id) used to be silently
+    // treated as a plain submit: the item meant to be replaced stayed queued or quarantined, so
+    // the old version landed next to its fix, or the failure and its blocked dependents stayed.
+    // Only the explicit option is checked; a replacement inherited from a worktree lease may name
+    // a `wt-<lease>` failure card rather than a queue item.
+    if let Some(old_id) = opts.replaces.as_deref() {
+        let state = load_state(paths, repo, &target_branch, &target_sha, cfg.queue.batch_size);
+        if !state.items.iter().any(|i| i.id == old_id) {
+            let slug_matches: Vec<&str> = state
+                .items
+                .iter()
+                .filter(|i| i.slug == old_id)
+                .map(|i| i.id.as_str())
+                .collect();
+            if slug_matches.is_empty() {
+                bail!(
+                    "unknown --replaces item '{old_id}': expected the id of an existing queue item"
+                );
+            }
+            bail!(
+                "unknown --replaces item '{old_id}': '{old_id}' is an item name, not an id; use the item id {}",
+                slug_matches.join(" or ")
+            );
+        }
+    }
+
     if !cfg.hooks.pre_submit.trim().is_empty() {
         run_hook(&cfg.hooks.pre_submit, repo.root(), "MQ_SUBMIT_SHA", &sha)?;
     }
