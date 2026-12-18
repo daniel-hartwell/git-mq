@@ -4571,3 +4571,140 @@ run = "test ! -f fail.flag"
         "inherited replacement must retire the quarantined lease item: {st}"
     );
 }
+
+#[test]
+fn t54_reject_replaces_and_retry_on_landed_item() {
+    let cfg = r#"
+[queue]
+auto_drain = false
+
+[[gates]]
+name = "verify"
+run = "true"
+"#;
+    let f = TestRepo::new(cfg);
+    let queue_refs = || git(&f.work, &["for-each-ref", "--format=%(refname)", "refs/mq/queue"]);
+    let landed_ids = |dr: &Value| -> Vec<String> {
+        dr["landed"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|v| v.as_str().unwrap().to_string())
+            .collect()
+    };
+
+    // Land an item, then enqueue a dependent behind it.
+    f.commit_branch("base", &[("base.txt", "1\n")]);
+    let landed_id = f.submit("base", "base", &[]);
+    let dr = f.mq_json(&["drain", "--once"]);
+    assert_eq!(landed_ids(&dr), vec![landed_id.clone()], "dr={dr}");
+
+    f.commit_branch("child", &[("child.txt", "1\n")]);
+    let child_id = f.submit("child", "child", &["--after", &landed_id]);
+    let refs_before = queue_refs();
+
+    // 1. CLI submit --replaces <landed_id> is rejected without publishing a queue ref,
+    //    mutating the landed record, or retargeting dependents.
+    f.commit_branch("fix", &[("fix.txt", "1\n")]);
+    let (code, out, err) =
+        f.mq(&["submit", "--branch", "fix", "--name", "fix", "--replaces", &landed_id]);
+    assert_ne!(code, 0, "--replaces on landed item must be rejected: {out}");
+    assert!(
+        err.contains("already landed"),
+        "stderr should explain item already landed: {err}"
+    );
+    assert_eq!(
+        queue_refs(),
+        refs_before,
+        "rejected --replaces must not publish a queue ref"
+    );
+    let st = f.mq_json(&["status"]);
+    let landed_row = st["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|i| i["id"] == landed_id)
+        .expect("landed item must stay in status");
+    assert_eq!(landed_row["state"]["state"], "landed", "st={st}");
+    let child_row = st["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|i| i["id"] == child_id)
+        .expect("child item must stay in status");
+    assert_eq!(
+        child_row["after"],
+        serde_json::json!([landed_id]),
+        "child after must not be retargeted: {st}"
+    );
+
+    // 2. CLI retry <landed_id> is rejected and leaves the landed item untouched.
+    let (code, out, err) = f.mq(&["retry", &landed_id]);
+    assert_ne!(code, 0, "retry on landed item must be rejected: {out}");
+    assert!(
+        err.contains("already landed"),
+        "stderr should explain item already landed: {err}"
+    );
+    assert_eq!(
+        queue_refs(),
+        refs_before,
+        "rejected retry must not republish a queue ref"
+    );
+    let st = f.mq_json(&["status"]);
+    let landed_row = st["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|i| i["id"] == landed_id)
+        .expect("landed item must stay in status after rejected retry");
+    assert_eq!(landed_row["state"]["state"], "landed", "st={st}");
+
+    // 3. MCP mq_submit (with replaces) and mq_retry reject the landed item with isError.
+    let mut child = bin_cmd()
+        .current_dir(&f.work)
+        .arg("mcp")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn git-mq mcp");
+    {
+        let stdin = child.stdin.as_mut().unwrap();
+        let req1 = serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "tools/call",
+            "params": { "name": "mq_submit", "arguments": { "branch": "fix", "name": "fix", "replaces": landed_id } }
+        });
+        let req2 = serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": 2,
+            "method": "tools/call",
+            "params": { "name": "mq_retry", "arguments": { "id": landed_id } }
+        });
+        writeln!(stdin, "{req1}").unwrap();
+        writeln!(stdin, "{req2}").unwrap();
+    }
+    let out = child.wait_with_output().expect("wait mcp");
+    let lines: Vec<Value> = String::from_utf8_lossy(&out.stdout)
+        .lines()
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect();
+    assert_eq!(lines.len(), 2, "expected 2 MCP responses: {lines:?}");
+    for resp in &lines {
+        assert_eq!(
+            resp["result"]["isError"],
+            serde_json::json!(true),
+            "mcp resp={resp}"
+        );
+    }
+    assert_eq!(
+        queue_refs(),
+        refs_before,
+        "rejected MCP calls must not publish queue refs"
+    );
+
+    // 4. The queued child dependent still lands cleanly.
+    let dr = f.mq_json(&["drain", "--once"]);
+    assert_eq!(landed_ids(&dr), vec![child_id], "dr={dr}");
+}

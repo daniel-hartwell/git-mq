@@ -221,22 +221,28 @@ pub fn submit_item(repo: &GitRepo, paths: &MqPaths, opts: &SubmitOptions) -> Res
     // a `wt-<lease>` failure card rather than a queue item.
     if let Some(old_id) = opts.replaces.as_deref() {
         let state = load_state(paths, repo, &target_branch, &target_sha, cfg.queue.batch_size);
-        if !state.items.iter().any(|i| i.id == old_id) {
-            let slug_matches: Vec<&str> = state
-                .items
-                .iter()
-                .filter(|i| i.slug == old_id)
-                .map(|i| i.id.as_str())
-                .collect();
-            if slug_matches.is_empty() {
+        match state.items.iter().find(|i| i.id == old_id) {
+            None => {
+                let slug_matches: Vec<&str> = state
+                    .items
+                    .iter()
+                    .filter(|i| i.slug == old_id)
+                    .map(|i| i.id.as_str())
+                    .collect();
+                if slug_matches.is_empty() {
+                    bail!(
+                        "unknown --replaces item '{old_id}': expected the id of an existing queue item"
+                    );
+                }
                 bail!(
-                    "unknown --replaces item '{old_id}': expected the id of an existing queue item"
+                    "unknown --replaces item '{old_id}': '{old_id}' is an item name, not an id; use the item id {}",
+                    slug_matches.join(" or ")
                 );
             }
-            bail!(
-                "unknown --replaces item '{old_id}': '{old_id}' is an item name, not an id; use the item id {}",
-                slug_matches.join(" or ")
-            );
+            Some(old_item) if matches!(old_item.state, ItemState::Landed) => {
+                bail!("item '{old_id}' already landed; submit a new item instead of replacing it");
+            }
+            Some(_) => {}
         }
     }
 
@@ -303,6 +309,11 @@ pub fn submit_item(repo: &GitRepo, paths: &MqPaths, opts: &SubmitOptions) -> Res
                     if matches!(old_item.state, ItemState::Testing) {
                         bail!(
                             "item '{old_id}' is currently testing in an active batch; wait for completion before replacing"
+                        );
+                    }
+                    if matches!(old_item.state, ItemState::Landed) {
+                        bail!(
+                            "item '{old_id}' already landed; submit a new item instead of replacing it"
                         );
                     }
                 }
@@ -503,6 +514,9 @@ pub fn retry_item(
             .ok_or_else(|| anyhow!("item '{item_id}' not found"))?;
         if matches!(item.state, ItemState::Testing) {
             bail!("item '{item_id}' is currently testing in an active batch");
+        }
+        if matches!(item.state, ItemState::Landed) {
+            bail!("item '{item_id}' already landed");
         }
         if let ItemState::Quarantined(r) = &item.state {
             if r.is_cancellation() {
